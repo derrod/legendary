@@ -864,4 +864,23 @@ impl EPCAPI {
         });
         self.store_graphql(UPLAY_REDEEM_QUERY, variables)
     }
+
+    /// Unauthenticated GET, mirroring Python's `unauth_session.get(url)`
+    /// (core.py cloud-save read links at core.py:1221/1243/1298/1435/1457).
+    /// Returns (status, body). No explicit timeout, matching Python's
+    /// unauth_session default (requests has none unless passed).
+    pub fn unauth_get(&self, url: &str) -> Result<(u16, Vec<u8>)> {
+        let resp = self.unauth_client.get(url).send()?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes()?.to_vec();
+        Ok((status, body))
+    }
+
+    /// Unauthenticated PUT, mirroring Python's `unauth_session.put(url, data=...)`
+    /// (core.py cloud-save write link at core.py:1178). Python does not check
+    /// the response status here; neither does this port.
+    pub fn unauth_put(&self, url: &str, data: Vec<u8>) -> Result<()> {
+        let _resp = self.unauth_client.put(url).body(data).send()?;
+        Ok(())
+    }
 }

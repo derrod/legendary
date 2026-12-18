@@ -8,15 +8,19 @@
 
 use crate::api::egs::{EPCAPI, Error as EgsError};
 use crate::api::lgd::LGDAPI;
-use crate::lfs::crossover::{mac_find_crossover_apps, mac_get_crossover_version};
+use crate::lfs::crossover::{mac_find_crossover_apps, mac_get_bottle_path, mac_get_crossover_version, mac_is_valid_bottle};
 use crate::lfs::egl::EPCLFS;
 use crate::lfs::lgndry::LGDLFS;
-use crate::lfs::utils::LockedJSONData;
+use crate::lfs::utils::{LockedJSONData, delete_filelist};
+use crate::lfs::wine_helpers::{case_insensitive_path_search, get_shell_folders, read_registry};
+use crate::models::chunk::Chunk;
 use crate::models::config::LGDConf;
-use crate::models::game::{Achievements, Game, GameAsset, InstalledGame, LaunchParameters, Sidecar};
+use crate::models::game::{Achievements, Game, GameAsset, InstalledGame, LaunchParameters, SaveGameFile, SaveGameStatus, Sidecar};
+use crate::models::manifest::Manifest;
 use crate::utils::egl_crypt::decrypt_epic_data;
 use crate::utils::env::is_windows_mac_or_pyi;
 use crate::utils::game_workarounds::update_workarounds;
+use crate::utils::savegame_helper::SaveGameHelper;
 use crate::utils::selective_dl::get_sdl_appname;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -774,6 +778,25 @@ impl LegendaryCore {
     /// TEMPORARY STUB for core.py:2088 `egl_sync` (section 6).
     /// Python returns None; call sites ignore the result.
     fn egl_sync(&mut self, _app_name: Option<&str>) {}
+
+    /// TEMPORARY STUB for core.py:1386 `load_manifest` (section 5 ports it).
+    /// Python dispatches on a leading '{': JSONManifest.read_all vs
+    /// Manifest.read_all. The JSON branch is deferred to S5: JSONManifest is
+    /// not a Manifest subtype in Rust, so S5 must decide enum/conversion and
+    /// adapt the S4 call sites if the return type differs.
+    fn load_manifest(data: &[u8]) -> Result<Manifest> {
+        if data.first() == Some(&b'{') {
+            return Err(anyhow!("JSON save manifests pending section 5 (core.py:1386)"));
+        }
+        Manifest::read_all(data)
+    }
+
+    /// TEMPORARY STUB for core.py:1818 `get_default_install_dir` (section 5).
+    /// Real body: config Legendary install_dir/mac_install_dir with
+    /// expanduser fallbacks ('~/Applications' Mac, '~/Games' otherwise).
+    fn get_default_install_dir(&self, _platform: &str) -> PathBuf {
+        PathBuf::new()
+    }
 }
 
 // ===================================================================
@@ -2810,3 +2833,1058 @@ impl LegendaryCore {
         Ok(format!("uplay://launch/{}?{}", game_id, urlencode(&parameters)))
     }
 }
+
+// =====================================================================
+// Section 4: cloud-save management (core.py:979-1358)
+//
+// get_save_games, get_save_path, check_savegame_state, upload_save,
+// download_saves, clean_saves. Forward references to later-section
+// methods (load_manifest, get_default_install_dir) and to EPCAPI
+// unauthenticated file-transfer helpers are flagged in the section
+// report for central stubbing by the lead.
+// =====================================================================
+
+impl LegendaryCore {
+    /// core.py:979-989: list cloud-save manifests.
+    ///
+    /// With an empty app_name, lists the cloud saves of every game.
+    /// Deviations:
+    /// - The EGS call can fail, so this returns Result (Python lets the
+    ///   exception propagate).
+    /// - Python parses lastModified with datetime.fromisoformat(value[:-1])
+    ///   (naive); chrono parses RFC 3339 directly (it accepts a trailing Z),
+    ///   and the ported SaveGameFile stores Option<DateTime<Utc>>, so the
+    ///   parsed instant is stored as UTC.
+    pub fn get_save_games(&self, app_name: &str) -> Result<Vec<SaveGameFile>> {
+        let savegames = self
+            .egs
+            .get_user_cloud_saves(app_name, !app_name.is_empty(), None)?;
+        let files = savegames
+            .get("files")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow!("cloud save listing response has no files"))?;
+
+        let mut saves: Vec<SaveGameFile> = Vec::new();
+        for (fname, f) in files {
+            if !fname.contains(".manifest") {
+                continue;
+            }
+            // core.py:985-986: fname is user/namespace/app_name/.../manifest.
+            let parts: Vec<&str> = fname.split('/').collect();
+            let app_seg = parts
+                .get(2)
+                .copied()
+                .ok_or_else(|| anyhow!("cloud save path {fname:?} has no app segment"))?;
+            let manifest_name = parts
+                .get(4)
+                .copied()
+                .ok_or_else(|| anyhow!("cloud save path {fname:?} has no manifest segment"))?;
+            let last_modified = json_key(f, "lastModified")?
+                .as_str()
+                .ok_or_else(|| anyhow!("cloud file {fname:?} has no lastModified"))?;
+
+            saves.push(SaveGameFile {
+                app_name: app_seg.to_string(),
+                filename: fname.clone(),
+                manifest_name: manifest_name.to_string(),
+                datetime: Some(parse_cloud_save_datetime(last_modified)?),
+            });
+        }
+
+        Ok(saves)
+    }
+
+    /// core.py:991-1113: resolve the local cloud-save folder of a game.
+    ///
+    /// platform selects the metadata attribute (Mac uses
+    /// CloudSaveFolder_MAC) and the placeholder set. Deviations:
+    /// - Python raises ValueError; this returns Err.
+    /// - A missing customAttributes yields the same not-supported error
+    ///   (Python would raise KeyError on the dict access first).
+    /// - The Python runtime check os.name != 'nt' is the compile-time
+    ///   cfg!(windows).
+    /// - os.path.realpath never fails in Python; std::fs::canonicalize does,
+    ///   so the unresolved join is used as a fallback, and the Windows
+    ///   verbatim prefix added by canonicalize is stripped.
+    /// - WINE shell-folder lookups that would raise KeyError in Python
+    ///   surface as Err.
+    pub fn get_save_path(&mut self, app_name: &str, platform: &str) -> Result<String> {
+        let game = self
+            .lgd
+            .get_game_meta(app_name)
+            .ok_or_else(|| anyhow!("Game unknown!"))?;
+
+        // core.py:994-997: platform-specific save folder attribute.
+        let save_path_attr = if platform == "Mac" {
+            "CloudSaveFolder_MAC"
+        } else {
+            "CloudSaveFolder"
+        };
+        let save_path = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|v| v.get(save_path_attr))
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_str)
+            .map(String::from);
+
+        // core.py:999-1000
+        let save_path = match save_path {
+            Some(p) if !p.is_empty() => p,
+            _ => return Err(anyhow!("Game does not support cloud saves")),
+        };
+
+        // core.py:1002-1003: replace backslashes
+        let mut save_path = save_path.replace('\\', "/");
+
+        // core.py:1005-1007
+        let igame = self
+            .lgd
+            .get_installed_game(app_name)
+            .ok_or_else(|| anyhow!("Game is not installed!"))?;
+
+        // core.py:1009-1013: known path placeholders.
+        let mut path_vars: HashMap<String, String> = HashMap::new();
+        path_vars.insert("{installdir}".to_string(), igame.install_path);
+        let account_id = {
+            let userdata = self
+                .lgd
+                .userdata()
+                .ok_or_else(|| anyhow!("userdata is not available"))?;
+            json_key(userdata, "account_id")?
+                .as_str()
+                .ok_or_else(|| anyhow!("userdata has no account_id"))?
+                .to_string()
+        };
+        path_vars.insert("{epicid}".to_string(), account_id);
+        // core.py:1015-1029: platform-specific placeholder sets.
+        if sys_platform() == "win32" {
+            // os.path.expandvars keeps the literal when a variable is unset.
+            let env_var = |name: &str, fallback: &str| -> String {
+                std::env::var(name).unwrap_or_else(|_| fallback.to_string())
+            };
+            let userprofile = env_var("USERPROFILE", "%userprofile%");
+            path_vars.insert(
+                "{appdata}".to_string(),
+                env_var("LOCALAPPDATA", "%LOCALAPPDATA%"),
+            );
+            path_vars.insert("{userdir}".to_string(), format!("{userprofile}/documents"));
+            path_vars.insert("{userprofile}".to_string(), userprofile.clone());
+            path_vars.insert(
+                "{usersavedgames}".to_string(),
+                format!("{userprofile}/Saved Games"),
+            );
+        } else if sys_platform() == "darwin" && platform == "Mac" {
+            // core.py:1022-1029: note that EGL resolves this to
+            // ~/Library/Application Support/Epic, but Loop Hero expects
+            // ~/Library/Application Support.
+            let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+            path_vars.insert(
+                "{appdata}".to_string(),
+                format!("{home}/Library/Application Support"),
+            );
+            path_vars.insert("{userdir}".to_string(), format!("{home}/Documents"));
+            path_vars.insert("{userlibrary}".to_string(), format!("{home}/Library"));
+        } else {
+            // core.py:1030-1079: locate a WINE prefix (CrossOver bottle on
+            // mac, per-app and default config values, Proton paths, process
+            // environment, then the ~/.wine default).
+            let mut wine_pfx: Option<String> = None;
+
+            // core.py:1031-1037: on mac, CrossOver takes precedence.
+            if sys_platform() == "darwin" {
+                let cx_bottle = self
+                    .lgd
+                    .config
+                    .get(&format!("{app_name}.env"), "CX_BOTTLE")
+                    .or_else(|| self.lgd.config.get(app_name, "crossover_bottle"));
+                if let Some(bottle) = cx_bottle {
+                    if mac_is_valid_bottle(&bottle) {
+                        wine_pfx = Some(mac_get_bottle_path(&bottle));
+                    }
+                }
+            }
+
+            // core.py:1039-1042: WINEPREFIX from per-app config.
+            if wine_pfx.is_none() {
+                wine_pfx = self
+                    .lgd
+                    .config
+                    .get(&format!("{app_name}.env"), "WINEPREFIX")
+                    .or_else(|| self.lgd.config.get(app_name, "wine_prefix"));
+            }
+
+            // core.py:1043-1047: Proton is not officially supported, but
+            // people still use it, so look for it.
+            if wine_pfx.is_none() {
+                if let Some(pfx) = self
+                    .lgd
+                    .config
+                    .get(&format!("{app_name}.env"), "STEAM_COMPAT_DATA_PATH")
+                {
+                    wine_pfx = Some(format!("{pfx}/pfx"));
+                }
+            }
+
+            // core.py:1049-1054: default CrossOver bottle.
+            if wine_pfx.is_none() && sys_platform() == "darwin" {
+                let cx_bottle = self
+                    .lgd
+                    .config
+                    .get("default.env", "CX_BOTTLE")
+                    .or_else(|| self.lgd.config.get("default", "crossover_bottle"));
+                if let Some(bottle) = cx_bottle {
+                    if mac_is_valid_bottle(&bottle) {
+                        wine_pfx = Some(mac_get_bottle_path(&bottle));
+                    }
+                }
+            }
+
+            // core.py:1056-1058: default WINEPREFIX.
+            if wine_pfx.is_none() {
+                wine_pfx = self
+                    .lgd
+                    .config
+                    .get("default.env", "WINEPREFIX")
+                    .or_else(|| self.lgd.config.get("default", "wine_prefix"));
+            }
+
+            // core.py:1059-1063: default Proton path.
+            if wine_pfx.is_none() {
+                if let Some(pfx) = self
+                    .lgd
+                    .config
+                    .get("default.env", "STEAM_COMPAT_DATA_PATH")
+                {
+                    wine_pfx = Some(format!("{pfx}/pfx"));
+                }
+            }
+
+            // core.py:1065-1069: process environment (mac bottle first).
+            if wine_pfx.is_none() && sys_platform() == "darwin" {
+                if let Ok(bottle) = std::env::var("CX_BOTTLE") {
+                    if mac_is_valid_bottle(&bottle) {
+                        wine_pfx = Some(mac_get_bottle_path(&bottle));
+                    }
+                }
+            }
+
+            // core.py:1071-1075: Proton / WINEPREFIX from the environment.
+            // An empty value counts as unset (Python falsy semantics).
+            if wine_pfx.is_none() {
+                match std::env::var("STEAM_COMPAT_DATA_PATH") {
+                    Ok(pfx) if !pfx.is_empty() => wine_pfx = Some(format!("{pfx}/pfx")),
+                    _ => {
+                        wine_pfx = std::env::var("WINEPREFIX").ok().filter(|p| !p.is_empty())
+                    }
+                }
+            }
+
+            // core.py:1077-1079: fall back to the WINE default.
+            if wine_pfx.is_none() {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+                wine_pfx = Some(format!("{home}/.wine"));
+            }
+
+            // core.py:1081-1104: resolve shell folders from the prefix.
+            if let Some(prefix) = &wine_pfx {
+                if Path::new(prefix).is_dir() {
+                    let wine_reg = read_registry(prefix);
+                    let wine_folders = get_shell_folders(&wine_reg, prefix);
+                    let folder = |key: &str| -> Result<String> {
+                        wine_folders.get(key).cloned().ok_or_else(|| {
+                            anyhow!("WINE shell folder {key:?} not found in WINE prefix")
+                        })
+                    };
+                    path_vars.insert("{appdata}".to_string(), folder("Local AppData")?);
+                    // core.py:1087-1088: maps to ~/Documents, but the name
+                    // is locale-dependent, so resolve the WINE symlink.
+                    let personal = folder("Personal")?;
+                    let personal_real = std::fs::canonicalize(&personal)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| personal);
+                    path_vars.insert("{userdir}".to_string(), personal_real);
+                    path_vars.insert(
+                        "{usersavedgames}".to_string(),
+                        folder("{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}")?,
+                    );
+
+                    // core.py:1091-1104: WINE prefixes using legacy appdata
+                    // paths do not resolve the relative Epic %LOCALAPPDATA%
+                    // paths correctly, so adjust the save path and set the
+                    // necessary variables.
+                    let appdata = folder("AppData")?;
+                    if !appdata.to_lowercase().contains("roaming") {
+                        path_vars.insert(
+                            "{locallow}".to_string(),
+                            folder("{A520A1A4-1780-4FF6-BD18-167343C5AF16}")?,
+                        );
+                        path_vars.insert("{roaming}".to_string(), appdata.clone());
+
+                        let save_path_lower = save_path.to_lowercase();
+                        if let Some(idx) = save_path_lower.find("locallow/") {
+                            save_path =
+                                format!("{{locallow/}}{}", &save_path[idx + 9..]);
+                        } else if let Some(idx) = save_path_lower.find("roaming/") {
+                            save_path =
+                                format!("{{roaming/}}{}", &save_path[idx + 8..]);
+                        }
+
+                        debug!(
+                            "Legacy AppData paths detected, adjusted save game folder to {save_path:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // core.py:1106-1108: substitute placeholders and join the parts.
+        let new_save_path: Vec<String> = save_path
+            .split('/')
+            .map(|p| {
+                path_vars
+                    .get(&p.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| p.to_string())
+            })
+            .collect();
+        let joined = join_path_parts(&new_save_path);
+
+        // core.py:1108: realpath (canonicalize, falling back to the
+        // unresolved join when the path does not exist).
+        let mut absolute_path = match std::fs::canonicalize(&joined) {
+            Ok(p) => strip_verbatim_prefix(&p.to_string_lossy()),
+            Err(_) => joined.clone(),
+        };
+
+        // core.py:1109-1111: resolve case-insensitively where possible.
+        if !cfg!(windows) && platform != "Mac" {
+            absolute_path = case_insensitive_path_search(&absolute_path);
+        }
+
+        Ok(absolute_path)
+    }
+
+    /// core.py:1115-1143: compare the newest local save file against the
+    /// cloud manifest timestamp.
+    ///
+    /// save is None when no cloud save is known for this game. Deviations:
+    /// - Python round-trips the local timestamp through the local timezone
+    ///   and back to UTC, which is instant-preserving; this converts the
+    ///   SystemTime straight to UTC (identical result).
+    /// - strptime failures raise in Python; this returns Err.
+    pub fn check_savegame_state(
+        &self,
+        path: &str,
+        save: Option<&SaveGameFile>,
+    ) -> Result<(
+        SaveGameStatus,
+        (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+    )> {
+        // core.py:1116-1120: newest mtime under path (a missing path yields
+        // nothing, like os.walk).
+        let mut latest: Option<std::time::SystemTime> = None;
+        for entry in walkdir::WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            // os.stat follows symlinks; std::fs::metadata does too.
+            if let Ok(meta) = std::fs::metadata(entry.path()) {
+                if let Ok(modified) = meta.modified() {
+                    latest = Some(match latest {
+                        Some(prev) if prev >= modified => prev,
+                        _ => modified,
+                    });
+                }
+            }
+        }
+
+        // core.py:1122-1123
+        if latest.is_none() && save.is_none() {
+            return Ok((SaveGameStatus::NoSave, (None, None)));
+        }
+
+        // core.py:1125-1126: local file time as a UTC instant.
+        let dt_local = latest.map(|st| chrono::DateTime::<chrono::Utc>::from(st));
+
+        // core.py:1127-1128
+        let save = match save {
+            Some(s) => s,
+            None => return Ok((SaveGameStatus::LocalNewer, (dt_local, None))),
+        };
+
+        // core.py:1130: the manifest name encodes the UTC creation time.
+        let dt_remote =
+            chrono::NaiveDateTime::parse_from_str(
+                &save.manifest_name,
+                "%Y.%m.%d-%H.%M.%S.manifest",
+            )
+            .map(|naive| naive.and_utc())
+            .map_err(|e| {
+                anyhow!(
+                    "failed to parse save manifest timestamp {:?}: {e}",
+                    save.manifest_name,
+                )
+            })?;
+
+        // core.py:1131-1132
+        if dt_local.is_none() {
+            return Ok((SaveGameStatus::RemoteNewer, (None, Some(dt_remote))));
+        }
+        let dt_local = dt_local.unwrap();
+
+        debug!("Local save date: {dt_local}, Remote save date: {dt_remote}");
+
+        // core.py:1136-1143: ideally the files themselves would be checked
+        // against the manifest; this is mostly a guess but accurate enough.
+        if (dt_local - dt_remote).abs().num_seconds() < 60 {
+            return Ok((SaveGameStatus::SameAge, (Some(dt_local), Some(dt_remote))));
+        }
+        if dt_local > dt_remote {
+            return Ok((SaveGameStatus::LocalNewer, (Some(dt_local), Some(dt_remote))));
+        }
+        Ok((SaveGameStatus::RemoteNewer, (Some(dt_local), Some(dt_remote))))
+    }
+
+    /// core.py:1145-1180: package and upload a local save folder.
+    ///
+    /// Deviations:
+    /// - local_dt is epoch seconds (the ported SaveGameHelper signature)
+    ///   rather than a Python datetime; None means now.
+    /// - The account id comes from lgd userdata: EPCAPI::user is private and
+    ///   holds the same value (established userdata pattern in this file).
+    /// - A created cloud file without a packed local file warns and skips
+    ///   (Python would raise AttributeError on None.read()).
+    /// - The writeLink PUT does not check the response status (matching
+    ///   Python unauth_session.put); transport errors still propagate.
+    pub fn upload_save(
+        &mut self,
+        app_name: &str,
+        save_dir: &str,
+        local_dt: Option<i64>,
+        disable_filtering: bool,
+    ) -> Result<()> {
+        let game = self
+            .lgd
+            .get_game_meta(app_name)
+            .ok_or_else(|| anyhow!("Game unknown!"))?;
+
+        // core.py:1148-1150: cloud folder attributes.
+        let custom_attr = game.metadata.get("customAttributes");
+        let attr_value = |value: &Value| {
+            value
+                .get("value")
+                .and_then(Value::as_str)
+                .map(String::from)
+        };
+        let save_path = custom_attr
+            .and_then(|v| v.get("CloudSaveFolder"))
+            .and_then(attr_value)
+            .filter(|s| !s.is_empty());
+        let save_path_mac = custom_attr
+            .and_then(|v| v.get("CloudSaveFolder_MAC"))
+            .and_then(attr_value)
+            .filter(|s| !s.is_empty());
+
+        // core.py:1152-1158: file inclusion/exclusion filters.
+        let mut include_f: Option<Vec<String>> = None;
+        let mut exclude_f: Option<Vec<String>> = None;
+        if !disable_filtering {
+            if let Some(v) = custom_attr
+                .and_then(|ca| ca.get("CloudIncludeList"))
+                .and_then(attr_value)
+            {
+                include_f = Some(v.split(',').map(String::from).collect());
+            }
+            if let Some(v) = custom_attr
+                .and_then(|ca| ca.get("CloudExcludeList"))
+                .and_then(attr_value)
+            {
+                exclude_f = Some(v.split(',').map(String::from).collect());
+            }
+        }
+
+        // core.py:1160-1161
+        if save_path.is_none() && save_path_mac.is_none() {
+            return Err(anyhow!("Game does not support cloud saves"));
+        }
+
+        // core.py:1163-1165
+        let account_id = {
+            let userdata = self
+                .lgd
+                .userdata()
+                .ok_or_else(|| anyhow!("userdata is not available"))?;
+            json_key(userdata, "account_id")?
+                .as_str()
+                .ok_or_else(|| anyhow!("userdata has no account_id"))?
+                .to_string()
+        };
+
+        let mut sgh = SaveGameHelper::new();
+        let files = sgh.package_savegame(
+            save_dir,
+            app_name,
+            &account_id,
+            save_path.as_deref().unwrap_or(""),
+            save_path_mac.as_deref().unwrap_or(""),
+            include_f.as_deref(),
+            exclude_f.as_deref(),
+            local_dt,
+        )?;
+
+        // core.py:1167-1169
+        if files.is_empty() {
+            info!(
+                "No files to upload. If you believe this is incorrect run command with --disable-filters"
+            );
+            return Ok(());
+        }
+
+        // core.py:1171-1172
+        let filenames: Vec<String> = files.keys().cloned().collect();
+        debug!("Packed files: {filenames:?}, creating cloud files...");
+        let resp = self.egs.create_game_cloud_saves(app_name, filenames)?;
+
+        // core.py:1174-1178
+        let resp_files = resp
+            .get("files")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow!("cloud save creation response has no files"))?;
+        info!("Starting upload...");
+        for (remote_path, file_info) in resp_files {
+            let write_link = json_key(file_info, "writeLink")?
+                .as_str()
+                .ok_or_else(|| anyhow!("cloud file {remote_path:?} has no writeLink"))?;
+            let Some(local_file) = files.get(remote_path) else {
+                warn!("No packed file for {remote_path:?}, skipping upload");
+                continue;
+            };
+            debug!("Uploading {remote_path:?}");
+            let data = std::fs::read(local_file.path())?;
+            self.egs.unauth_put(write_link, data)?;
+        }
+
+        info!("Finished uploading savegame.");
+        Ok(())
+    }
+
+    /// core.py:1182-1280: download cloud saves.
+    ///
+    /// Empty app_name/manifest_name/save_dir mean all games / all manifests /
+    /// the per-game subfolder under the install dir .saves. With clean_dir
+    /// set and app_name non-empty, files excluded by the game include/exclude
+    /// filters are deleted from the save dir first. Deviations:
+    /// - get_default_install_dir (core.py:1818, later section) is assumed to
+    ///   be fn get_default_install_dir(&self, platform: &str) -> PathBuf.
+    /// - load_manifest (core.py:1386, later section) is assumed to be
+    ///   fn load_manifest(data: &[u8]) -> Result<Manifest>.
+    /// - Cloud file transfers go through EPCAPI::unauth_get/unauth_put
+    ///   (assumed helpers over the unauthenticated client); Python uses
+    ///   egs.unauth_session directly.
+    /// - Python reads chunks with no decryption secrets; an empty secret map
+    ///   is passed to Chunk::read_buffer.
+    /// - log.fatal has no equivalent in the log crate; fatal paths log at
+    ///   error level.
+    /// - os.utime is handled by the private set_file_mtime helper; the
+    ///   local-timezone round-trip is skipped because the timestamp passed
+    ///   to utime is absolute.
+    pub fn download_saves(
+        &self,
+        app_name: &str,
+        manifest_name: &str,
+        save_dir: &str,
+        clean_dir: bool,
+    ) -> Result<()> {
+        // core.py:1183-1185
+        let saves_root = self.get_default_install_dir("Windows").join(".saves");
+        if !saves_root.exists() {
+            std::fs::create_dir_all(&saves_root)?;
+        }
+
+        let savegames = self.egs.get_user_cloud_saves(app_name, false, None)?;
+        let files = savegames
+            .get("files")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow!("cloud save listing response has no files"))?;
+
+        for (fname, f) in files {
+            if !fname.contains(".manifest") {
+                continue;
+            }
+            let parts: Vec<&str> = fname.split('/').collect();
+            let app_seg = parts
+                .get(2)
+                .copied()
+                .ok_or_else(|| anyhow!("cloud save path {fname:?} has no app segment"))?;
+            let cloud_manifest = parts
+                .get(4)
+                .copied()
+                .ok_or_else(|| anyhow!("cloud save path {fname:?} has no manifest segment"))?;
+
+            // core.py:1195-1196
+            if !manifest_name.is_empty() && cloud_manifest != manifest_name {
+                continue;
+            }
+
+            // core.py:1197-1200
+            let mut current_dir = save_dir.to_string();
+            if save_dir.is_empty() {
+                let stem = cloud_manifest
+                    .rsplit_once('.')
+                    .map(|(before, _)| before)
+                    .unwrap_or(cloud_manifest);
+                current_dir = saves_root
+                    .join(app_seg)
+                    .join(stem)
+                    .to_string_lossy()
+                    .to_string();
+                if !Path::new(&current_dir).exists() {
+                    std::fs::create_dir_all(&current_dir)?;
+                }
+            }
+
+            // core.py:1202-1217: delete files excluded by the filters.
+            if !app_name.is_empty() && clean_dir {
+                let game = self
+                    .lgd
+                    .get_game_meta(app_name)
+                    .ok_or_else(|| anyhow!("Game unknown!"))?;
+                let custom_attr = game.metadata.get("customAttributes");
+                let attr_value = |value: &Value| {
+                    value
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                };
+                let split_list = |v: Option<String>| {
+                    v.map(|s| s.split(',').map(String::from).collect::<Vec<String>>())
+                };
+                // Only delete files matching the include/exclude filters;
+                // this matters for games storing saves in the install dir.
+                let include_f = split_list(
+                    custom_attr
+                        .and_then(|ca| ca.get("CloudIncludeList"))
+                        .and_then(attr_value),
+                );
+                let exclude_f = split_list(
+                    custom_attr
+                        .and_then(|ca| ca.get("CloudExcludeList"))
+                        .and_then(attr_value),
+                );
+
+                let sgh = SaveGameHelper::new();
+                let save_files = sgh.get_deletion_list(
+                    &current_dir,
+                    include_f.as_deref(),
+                    exclude_f.as_deref(),
+                );
+                info!("Deleting old save files...");
+                delete_filelist(&current_dir, &save_files, false, true, true);
+            }
+
+            // core.py:1219-1228: download the manifest.
+            let display_name = fname.splitn(3, '/').nth(2).unwrap_or_default();
+            info!("Downloading {display_name:?}...");
+            let manifest_link = json_key(f, "readLink")?
+                .as_str()
+                .ok_or_else(|| anyhow!("cloud file {fname:?} has no readLink"))?;
+            let (status, content) = self.egs.unauth_get(manifest_link)?;
+            if status != 200 {
+                error!("Download failed, status code: {status}");
+                continue;
+            }
+            if content.is_empty() {
+                error!("Manifest is empty! Skipping...");
+                continue;
+            }
+
+            // core.py:1230
+            let m = Self::load_manifest(&content)?;
+
+            // core.py:1232-1248: download chunks required for extraction.
+            let base_parts: Vec<&str> = fname.splitn(4, '/').take(3).collect();
+            let mut chunks: HashMap<u128, Vec<u8>> = HashMap::new();
+            for chunk in &m.chunk_data_list.elements {
+                let chunk_path = chunk.path();
+                let cpath = cloud_chunk_path(&base_parts, &chunk_path);
+                let Some(chunk_file) = files.get(&cpath) else {
+                    warn!("Chunk {cpath:?} not in file list, save data may be incomplete!");
+                    continue;
+                };
+                debug!("Downloading chunk {cpath:?}");
+                let chunk_link = json_key(chunk_file, "readLink")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("cloud file {cpath:?} has no readLink"))?;
+                let (status, content) = self.egs.unauth_get(chunk_link)?;
+                if status != 200 {
+                    error!("Download failed, status code: {status}");
+                    break;
+                }
+                let mut c = Chunk::read_buffer(&content, &HashMap::new())?;
+                let data = c.data()?;
+                chunks.insert(c.guid_num(), data);
+            }
+
+            // core.py:1250-1258
+            if chunks.is_empty() {
+                if !manifest_name.is_empty() {
+                    error!(
+                        "No chunks were available, aborting. Try running legendary clean-saves {app_name} and try again."
+                    );
+                    return Ok(());
+                }
+                error!(
+                    "No chunks were available, skipping. You can run legendary clean-saves to remove this broken save from your account."
+                );
+                continue;
+            }
+
+            // core.py:1260-1278: write the extracted files.
+            for fm in &m.file_manifest_list.elements {
+                let (dirs, file_name) = match fm.filename.rsplit_once('/') {
+                    Some((d, n)) => (d, n),
+                    None => ("", fm.filename.as_str()),
+                };
+                let fdir = if dirs.is_empty() {
+                    current_dir.clone()
+                } else {
+                    Path::new(&current_dir)
+                        .join(dirs)
+                        .to_string_lossy()
+                        .to_string()
+                };
+                if !Path::new(&fdir).exists() {
+                    std::fs::create_dir_all(&fdir)?;
+                }
+                let fpath = Path::new(&fdir).join(file_name);
+                debug!("Writing {:?}...", fpath);
+
+                let mut buf: Vec<u8> = Vec::new();
+                for cp in &fm.chunk_parts {
+                    match chunks.get(&cp.guid_num()) {
+                        Some(data) => {
+                            let start = cp.offset as usize;
+                            let end = start + cp.size as usize;
+                            buf.extend_from_slice(
+                                data.get(start..end.min(data.len())).unwrap_or(&[])
+                            );
+                        }
+                        None => {
+                            error!("Chunk part for {file_name} is missing, file may be corrupted!");
+                        }
+                    }
+                }
+                std::fs::write(&fpath, &buf)?;
+
+                // core.py:1275-1278: set mtime to the savegame creation
+                // timestamp (f_parts[4] is the cloud manifest name; note the
+                // Python loop rebinds fname to the local file name).
+                let m_date = chrono::NaiveDateTime::parse_from_str(
+                    cloud_manifest,
+                    "%Y.%m.%d-%H.%M.%S.manifest",
+                )
+                .map(|naive| naive.and_utc())
+                .map_err(|e| {
+                    anyhow!("failed to parse save manifest timestamp {cloud_manifest:?}: {e}")
+                })?;
+                let fpath_str = fpath.to_string_lossy().to_string();
+                set_file_mtime(&fpath_str, m_date.timestamp());
+            }
+        }
+
+        info!("Successfully completed savegame download.");
+        Ok(())
+    }
+
+    /// core.py:1282-1357: delete broken/orphaned files from the cloud-save
+    /// service.
+    ///
+    /// Manifests whose chunks are all missing are always deleted; with
+    /// delete_incomplete, manifests missing some chunks are deleted too,
+    /// otherwise they are only reported. Chunks not referenced by any
+    /// manifest (whose app status could be determined) are deleted as well.
+    /// Deviations: forward references (load_manifest, unauth_get) as in
+    /// download_saves; Python rebinds app_name inside the loop (shadowing),
+    /// which is file_app here with identical semantics; malformed paths use
+    /// an empty app segment where Python would raise IndexError.
+    pub fn clean_saves(&self, app_name: &str, delete_incomplete: bool) -> Result<()> {
+        let savegames = self.egs.get_user_cloud_saves(app_name, false, None)?;
+        let files = savegames
+            .get("files")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow!("cloud save listing response has no files"))?;
+
+        let mut deletion_list: Vec<String> = Vec::new();
+        let mut used_chunks: HashSet<String> = HashSet::new();
+        let mut do_not_delete: HashSet<String> = HashSet::new();
+
+        // core.py:1289-1336: check that all chunks for manifests are there.
+        for (fname, f) in files {
+            if !fname.contains(".manifest") {
+                continue;
+            }
+
+            let file_app = fname.splitn(4, '/').nth(2).unwrap_or_default();
+            let display_name = fname.splitn(3, '/').nth(2).unwrap_or_default();
+            info!("Checking {file_app} {display_name:?}...");
+
+            // core.py:1297-1312: download the manifest.
+            let manifest_link = json_key(f, "readLink")?
+                .as_str()
+                .ok_or_else(|| anyhow!("cloud file {fname:?} has no readLink"))?;
+            let (status, content) = self.egs.unauth_get(manifest_link)?;
+
+            if status == 404 {
+                error!("Manifest is missing! Marking for deletion.");
+                deletion_list.push(fname.clone());
+                continue;
+            }
+            if status != 200 {
+                warn!("Download failed, status code: {status}. Skipping...");
+                do_not_delete.insert(file_app.to_string());
+                continue;
+            }
+            if content.is_empty() {
+                error!("Manifest is empty! Marking for deletion.");
+                deletion_list.push(fname.clone());
+                continue;
+            }
+
+            // core.py:1314-1325: check that all required chunks are present.
+            let m = Self::load_manifest(&content)?;
+            let total_chunks = m.chunk_data_list.count;
+            let base_parts: Vec<&str> = fname.splitn(4, '/').take(3).collect();
+            let mut chunk_fnames: HashSet<String> = HashSet::new();
+            let mut missing_chunks: u32 = 0;
+            for chunk in &m.chunk_data_list.elements {
+                let chunk_path = chunk.path();
+                let cpath = cloud_chunk_path(&base_parts, &chunk_path);
+                chunk_fnames.insert(cpath.clone());
+                if !files.contains_key(&cpath) {
+                    missing_chunks += 1;
+                }
+            }
+
+            // core.py:1327-1334
+            if (missing_chunks > 0 && missing_chunks < total_chunks && delete_incomplete)
+                || missing_chunks == total_chunks
+            {
+                error!("Chunk(s) missing, marking manifest for deletion.");
+                deletion_list.push(fname.clone());
+                continue;
+            }
+            if missing_chunks > 0 && missing_chunks < total_chunks {
+                error!(
+                    "Some chunk(s) missing, optionally run legendary download-saves to obtain a backup of the corrupted save, then re-run this command with --delete-incomplete to remove it from the cloud save service."
+                );
+            }
+
+            used_chunks.extend(chunk_fnames);
+        }
+
+        // core.py:1338-1346: orphaned chunks (not used in any manifest).
+        for fname in files.keys() {
+            if used_chunks.contains(fname) || fname.contains(".manifest") {
+                continue;
+            }
+            // Skip chunks where orphan status could not be reliably determined.
+            let app_seg = fname.splitn(4, '/').nth(2).unwrap_or_default();
+            if do_not_delete.contains(app_seg) {
+                continue;
+            }
+            debug!("Marking orphaned chunk {fname:?} for deletion.");
+            deletion_list.push(fname.clone());
+        }
+
+        // core.py:1348-1355
+        if !deletion_list.is_empty() {
+            info!("Deleting unused/broken files...");
+            for fname in &deletion_list {
+                debug!("Deleting {fname:?}");
+                self.egs.delete_game_cloud_save_file(fname)?;
+            }
+            info!("Deleted {} files.", deletion_list.len());
+        } else {
+            info!("Nothing to delete.");
+        }
+
+        info!("Successfully completed savegame cleanup.");
+        Ok(())
+    }
+}
+
+// ---- Section 4 private helpers (free functions, S1 convention) -------
+
+    /// Parse an Epic cloud-save lastModified timestamp.
+    ///
+    /// Python uses datetime.fromisoformat(value[:-1]) because pre-3.11
+    /// fromisoformat rejects the trailing Z; chrono parses RFC 3339 directly,
+    /// so a plain parse is tried first and a Z-stripped retry with an
+    /// explicit +00:00 offset is the fallback.
+    fn parse_cloud_save_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(value) {
+            return Ok(dt.with_timezone(&chrono::Utc));
+        }
+        let stripped = value.strip_suffix('Z').unwrap_or(value);
+        chrono::DateTime::parse_from_rfc3339(&format!("{stripped}+00:00"))
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .map_err(|e| anyhow!("failed to parse cloud save timestamp {value:?}: {e}"))
+    }
+
+    /// Build a cloud chunk path: the first three path segments of the
+    /// manifest entry plus the chunk relative path (Python:
+    /// fname.split("/", 3)[:3] + [chunk.path]).
+    fn cloud_chunk_path(base_parts: &[&str], chunk_path: &str) -> String {
+        if base_parts.is_empty() {
+            chunk_path.to_string()
+        } else {
+            format!("{}/{}", base_parts.join("/"), chunk_path)
+        }
+    }
+
+    /// Join path parts with forward slashes, resetting on absolute parts
+    /// (Python os.path.join(*parts) semantics).
+    fn join_path_parts(parts: &[String]) -> String {
+        let mut out = String::new();
+        for part in parts {
+            let absolute = part.starts_with('/')
+                || (part.len() >= 2 && part.as_bytes()[1] == b':');
+            if absolute {
+                out.clear();
+                out.push_str(part);
+            } else if out.is_empty() {
+                out.push_str(part);
+            } else {
+                out.push('/');
+                out.push_str(part);
+            }
+        }
+        out
+    }
+
+    /// Strip the Windows verbatim prefix that std::fs::canonicalize adds;
+    /// Python os.path.realpath never adds it.
+    fn strip_verbatim_prefix(path: &str) -> String {
+        match path.strip_prefix(r"\\?\") {
+            Some(stripped) => stripped.to_string(),
+            None => path.to_string(),
+        }
+    }
+
+    /// Set a file access/modification time to secs seconds since the UNIX
+    /// epoch (Python os.utime(fpath, (ts, ts))).
+    ///
+    /// The standard library has no mtime setter and no filetime crate is in
+    /// the dependency list, so this is a small FFI shim (utimensat on unix,
+    /// CreateFileW/SetFileTime on Windows; the codebase already uses raw FFI
+    /// in lfs/windows_helpers.rs). Failures warn but are not fatal: a wrong
+    /// save timestamp must not abort a download.
+    #[cfg(unix)]
+    fn set_file_mtime(path: &str, secs: i64) {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+
+        unsafe extern "C" {
+            fn utimensat(
+                dirfd: i32,
+                path: *const std::ffi::c_char,
+                times: *const Timespec,
+                flags: i32,
+            ) -> i32;
+        }
+
+        let times = [
+            Timespec { tv_sec: secs, tv_nsec: 0 },
+            Timespec { tv_sec: secs, tv_nsec: 0 },
+        ];
+        let c_path = match std::ffi::CString::new(path) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("Failed to set mtime for {path:?}: {e}");
+                return;
+            }
+        };
+        // AT_FDCWD = -100; flags 0 follows symlinks, like os.utime on a path.
+        let rc = unsafe { utimensat(-100, c_path.as_ptr(), times.as_ptr(), 0) };
+        if rc != 0 {
+            warn!("Failed to set mtime for {path:?}: utimensat returned {rc}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_file_mtime(path: &str, secs: i64) {
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                sd: *const c_void,
+                creation: u32,
+                flags: u32,
+                template: *const c_void,
+            ) -> *mut c_void;
+            fn SetFileTime(
+                handle: *mut c_void,
+                creation: *const FileTime,
+                access: *const FileTime,
+                write: *const FileTime,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_SHARE_ALL: u32 = 0x7;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() || handle as isize == -1 {
+            warn!("Failed to open {path:?} for mtime update");
+            return;
+        }
+        // FILETIME counts 100ns intervals since 1601-01-01, which is the
+        // UNIX epoch plus 11644473600 seconds.
+        let intervals = (((secs as i64) + 11_644_473_600) * 10_000_000).max(0) as u64;
+        let ft = FileTime {
+            low: intervals as u32,
+            high: (intervals >> 32) as u32,
+        };
+        let ok = unsafe { SetFileTime(handle, std::ptr::null(), std::ptr::null(), &ft) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            warn!("Failed to set mtime for {path:?}");
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn set_file_mtime(_path: &str, _secs: i64) {
+        warn!("Setting file modification time is not supported on this platform");
+    }
