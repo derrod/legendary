@@ -16,7 +16,6 @@ bitflags = "2"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-csv = "1"
 env_logger = "0.11"
 flate2 = "1"
 fs2 = "0.4"
@@ -40,6 +39,9 @@ wildmatch = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+
+[build-dependencies]
+winres = "0.1"
 
 [[bin]]
 name = "legendary"
