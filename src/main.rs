@@ -1,10 +1,9 @@
 //! Binary entry point — Rust port of `zipapp_main.py` + `legendary.cli:main`.
-//! Final wiring lands in the integration task (W6); placeholder keeps the crate green.
+//!
+//! The Python zipapp bootstrap vendored packages at runtime into a cache
+//! directory; the Rust binary is statically linked and needs no bootstrap.
+//! `legendary::cli::main()` handles its own error reporting and exit codes.
 
 fn main() {
-    eprintln!(
-        "legendary {} ({}) — Rust rewrite in progress",
-        legendary::version::VERSION,
-        legendary::version::CODENAME,
-    );
+    legendary::cli::main();
 }
