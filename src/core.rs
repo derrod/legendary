@@ -8,17 +8,18 @@
 
 use crate::api::egs::{EPCAPI, Error as EgsError};
 use crate::api::lgd::LGDAPI;
+use crate::lfs::crossover::{mac_find_crossover_apps, mac_get_crossover_version};
 use crate::lfs::egl::EPCLFS;
 use crate::lfs::lgndry::LGDLFS;
 use crate::lfs::utils::LockedJSONData;
 use crate::models::config::LGDConf;
-use crate::models::game::{Achievements, Game, GameAsset, InstalledGame, Sidecar};
+use crate::models::game::{Achievements, Game, GameAsset, InstalledGame, LaunchParameters, Sidecar};
 use crate::utils::egl_crypt::decrypt_epic_data;
 use crate::utils::env::is_windows_mac_or_pyi;
 use crate::utils::game_workarounds::update_workarounds;
 use crate::utils::selective_dl::get_sdl_appname;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -1983,5 +1984,829 @@ impl LegendaryCore {
     /// Port of Python _get_installed_game (core.py:733-734).
     fn _get_installed_game(&mut self, app_name: &str) -> Option<InstalledGame> {
         self.lgd.get_installed_game(app_name)
+    }
+}
+
+// --- section 3: launch environment, launch command, launch parameters,
+// --- and third-party store URIs (core.py:736-978) ---
+
+/// Port of Python shlex.split with posix=True (used at core.py:785 and
+/// core.py:934).
+///
+/// Deviation: the shlex crate pinned by Cargo.toml (version 1) only
+/// implements POSIX-mode splitting; it returns None for unbalanced quotes
+/// or invalid escapes, which corresponds to the Python ValueError that
+/// propagates out of shlex.split.
+fn shlex_split_posix(input: &str) -> Result<Vec<String>> {
+    shlex::split(input)
+        .ok_or_else(|| anyhow!("Failed to parse launch arguments: unbalanced quotes or invalid escape"))
+}
+
+/// Port of Python shlex.split with posix=False (used at core.py:877 and
+/// core.py:884).
+///
+/// Deviation: the shlex crate pinned by Cargo.toml (version 1) has no
+/// non-POSIX mode, so this is a hand-rolled splitter. It splits on
+/// whitespace, keeps the quote characters in the tokens, and does not
+/// treat the backslash as an escape character, matching Python
+/// non-POSIX behavior for the common cases. An unterminated quote is an
+/// error, matching the Python ValueError for a missing closing quotation.
+fn shlex_split_nonposix(input: &str) -> Result<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in input.chars() {
+        if let Some(q) = quote {
+            current.push(c);
+            if c == q {
+                quote = None;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+            current.push(c);
+            in_word = true;
+        } else if c.is_whitespace() {
+            if in_word {
+                words.push(std::mem::take(&mut current));
+                in_word = false;
+            }
+        } else {
+            current.push(c);
+            in_word = true;
+        }
+    }
+    if quote.is_some() {
+        anyhow::bail!("No closing quotation");
+    }
+    if in_word {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+/// Port of Python urllib.parse.quote_plus: percent-encode everything
+/// outside the unreserved set (letters, digits, underscore, dot, hyphen,
+/// tilde), with the space character as a plus sign.
+fn url_quote_plus(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Port of Python urllib.parse.urlencode for a list of string key-value
+/// pairs: quote_plus each key and value and join the pairs with
+/// ampersands.
+fn urlencode(parameters: &[(String, String)]) -> String {
+    parameters
+        .iter()
+        .map(|(key, value)| format!("{}={}", url_quote_plus(key), url_quote_plus(value)))
+        .collect::<Vec<String>>()
+        .join("&")
+}
+
+/// Port of Python urllib.parse.unquote_plus: plus decodes to space and
+/// percent escapes decode to bytes.
+///
+/// Deviation: invalid percent escapes are kept verbatim (Python leaves
+/// them alone too) and the decoded bytes become a String with UTF-8
+/// lossy decoding (Python unquote defaults to errors=replace).
+fn url_unquote_plus(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Port of Python urllib.parse.parse_qsl with the default ampersand
+/// separator: splits a query string into key-value pairs, unquote_plus
+/// decoding each part; a segment without an equals sign yields an empty
+/// value.
+///
+/// Deviation: recent Python versions split on ampersands only; older
+/// versions also split on semicolons, which this port does not do.
+fn parse_qsl(input: &str) -> Vec<(String, String)> {
+    input
+        .split('&')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let mut parts = segment.splitn(2, '=');
+            let key = parts.next().unwrap_or("");
+            let value = parts.next().unwrap_or("");
+            (url_unquote_plus(key), url_unquote_plus(value))
+        })
+        .collect()
+}
+
+/// os.path.join for executable paths: a child component that is absolute
+/// (or starts with a slash) replaces the base path, mirroring Python
+/// os.path.join. Used at core.py:853 and core.py:858.
+fn join_os_path(base: &str, child: &str) -> PathBuf {
+    let child_path = Path::new(child);
+    if child_path.is_absolute() || child.starts_with('/') {
+        child_path.to_path_buf()
+    } else {
+        Path::new(base).join(child_path)
+    }
+}
+
+impl LegendaryCore {
+    /// Port of Python get_app_environment (core.py:736-777): builds the
+    /// environment override map used when launching a game.
+    ///
+    /// Python signature: get_app_environment(self, app_name,
+    /// wine_pfx=None, cx_bottle=None, disable_wine=False) returning
+    /// a dict.
+    ///
+    /// Deviations:
+    /// - The returned dict is a serde_json object of string values,
+    ///   since LaunchParameters.environment is a JSON value in the
+    ///   Rust models.
+    /// - LGDConf lowercases section and key names (existing
+    ///   configparser deviation), so environment keys taken from the
+    ///   config may be lowercased.
+    pub fn get_app_environment(
+        &self,
+        app_name: &str,
+        wine_pfx: Option<&str>,
+        cx_bottle: Option<&str>,
+        disable_wine: bool,
+    ) -> Value {
+        let mut env: Map<String, Value> = Map::new();
+
+        // core.py:739-750: merge the default.env and per-app env sections,
+        // skipping falsy values and keys commented out with a leading
+        // semicolon.
+        let app_env_section = format!("{}.env", app_name);
+        for section in ["default.env", app_env_section.as_str()] {
+            if let Some(options) = self.lgd.config.ini.get_map_ref().get(section) {
+                for (key, value) in options {
+                    let keep = value
+                        .as_deref()
+                        .map_or(false, |v| !v.is_empty())
+                        && !key.starts_with(';');
+                    if keep {
+                        env.insert(
+                            key.clone(),
+                            Value::String(value.clone().unwrap_or_default()),
+                        );
+                    }
+                }
+            }
+        }
+
+        // core.py:752-753: nothing else applies with wine disabled.
+        if disable_wine {
+            return Value::Object(env);
+        }
+
+        // core.py:756-768: CrossOver bottle selection on macOS.
+        if sys_platform() == "darwin" {
+            let mut bottle: Option<String> = None;
+            if let Some(param) = cx_bottle.filter(|b| !b.is_empty()) {
+                env.insert("CX_BOTTLE".to_string(), Value::String(param.to_string()));
+                bottle = Some(param.to_string());
+            } else if std::env::var_os("CX_BOTTLE").is_none() {
+                // only fall back to config if not already set in env
+                let mut from_config = self
+                    .lgd
+                    .config
+                    .get("default", "crossover_bottle")
+                    .unwrap_or_else(|| "Legendary".to_string());
+                if let Some(app_value) = self.lgd.config.get(app_name, "crossover_bottle") {
+                    from_config = app_value;
+                }
+                if !from_config.is_empty() {
+                    env.insert("CX_BOTTLE".to_string(), Value::String(from_config.clone()));
+                    bottle = Some(from_config);
+                }
+            } else {
+                // core.py:765: already set in the environment
+                bottle = std::env::var("CX_BOTTLE").ok();
+            }
+
+            if let Some(bottle) = bottle.filter(|b| !b.is_empty()) {
+                debug!("Using CrossOver Bottle {:?}", bottle);
+            }
+        }
+
+        // core.py:770-775: wine prefix override.
+        if let Some(prefix) = wine_pfx.filter(|p| !p.is_empty()) {
+            env.insert("WINEPREFIX".to_string(), Value::String(prefix.to_string()));
+        } else if std::env::var_os("WINEPREFIX").is_none() {
+            // only use the config variable if not already set in the
+            // environment
+            if let Some(prefix) = self
+                .lgd
+                .config
+                .get(app_name, "wine_prefix")
+                .filter(|p| !p.is_empty())
+            {
+                env.insert("WINEPREFIX".to_string(), Value::String(prefix));
+            }
+        }
+
+        Value::Object(env)
+    }
+
+    /// Port of Python get_app_launch_command (core.py:779-815): builds
+    /// the command prefix used to launch a game (wrapper arguments plus
+    /// the wine binary).
+    ///
+    /// Python signature: get_app_launch_command(self, app_name,
+    /// wrapper=None, wine_binary=None, crossover_app=None,
+    /// disable_wine=False).
+    ///
+    /// Deviations:
+    /// - Python raises IndexError from cx_apps[0] when CrossOver
+    ///   auto-detection finds nothing; this port leaves the crossover
+    ///   app unset in that case and falls through to the wine executable
+    ///   config below.
+    /// - A CrossOver version that cannot be read is logged as None,
+    ///   matching Python formatting of a missing version.
+    pub fn get_app_launch_command(
+        &self,
+        app_name: &str,
+        wrapper: Option<&str>,
+        wine_binary: Option<&str>,
+        crossover_app: Option<&str>,
+        disable_wine: bool,
+    ) -> Result<Vec<String>> {
+        let mut cmd: Vec<String> = Vec::new();
+
+        // core.py:782-785: wrapper from the argument, the per-app config
+        // section, or the default config section.
+        let wrapper = wrapper
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .or_else(|| self.lgd.config.get(app_name, "wrapper"))
+            .or_else(|| self.lgd.config.get("default", "wrapper"))
+            .filter(|w| !w.is_empty());
+        if let Some(wrapper) = wrapper {
+            cmd.extend(shlex_split_posix(&wrapper)?);
+        }
+
+        // core.py:787: the wine handling only applies outside Windows.
+        if std::env::consts::OS != "windows" && !disable_wine {
+            let mut crossover_app = crossover_app
+                .filter(|a| !a.is_empty())
+                .map(String::from)
+                .unwrap_or_default();
+            let mut wine_binary = wine_binary
+                .filter(|w| !w.is_empty())
+                .map(String::from);
+
+            // core.py:788-796: CrossOver auto-detection on macOS.
+            if sys_platform() == "darwin" && crossover_app.is_empty() && wine_binary.is_none() {
+                crossover_app = self
+                    .lgd
+                    .config
+                    .get("default", "crossover_app")
+                    .unwrap_or_default();
+                if let Some(app_value) = self.lgd.config.get(app_name, "crossover_app") {
+                    crossover_app = app_value;
+                }
+                if crossover_app.is_empty()
+                    && !config_getbool(
+                        &self.lgd.config,
+                        "Legendary",
+                        "disable_auto_crossover",
+                        false,
+                    )
+                {
+                    let cx_apps = mac_find_crossover_apps();
+                    // Python cx_apps[0] would raise IndexError on an empty
+                    // list; skipping keeps the wine fallback working.
+                    if let Some((cx_version, cx_app)) = cx_apps.first() {
+                        debug!("Default CrossOver found: {} ({})", cx_app, cx_version);
+                        crossover_app = cx_app.clone();
+                    }
+                }
+            }
+
+            // core.py:798-805: wine binary from the CrossOver app bundle.
+            if sys_platform() == "darwin" && !crossover_app.is_empty() {
+                let wine_path = Path::new(&crossover_app)
+                    .join("Contents")
+                    .join("SharedSupport")
+                    .join("CrossOver")
+                    .join("bin")
+                    .join("wine");
+                if wine_path.exists() {
+                    wine_binary = Some(wine_path.to_string_lossy().into_owned());
+                    let cx_version =
+                        mac_get_crossover_version(&crossover_app).unwrap_or("None".to_string());
+                    info!("Using CrossOver {} ({})", cx_version, crossover_app);
+                } else {
+                    warn!(
+                        "Specified CrossOver app not valid (no wine binary): {}",
+                        crossover_app
+                    );
+                }
+            }
+
+            // core.py:807-811: wine executable from the config.
+            if wine_binary.is_none() {
+                let mut wine_executable = self
+                    .lgd
+                    .config
+                    .get("default", "wine_executable")
+                    .unwrap_or_else(|| "wine".to_string());
+                if let Some(app_value) = self.lgd.config.get(app_name, "wine_executable") {
+                    wine_executable = app_value;
+                }
+                wine_binary = Some(wine_executable);
+            }
+
+            // core.py:813
+            if let Some(wine_binary) = wine_binary {
+                cmd.push(wine_binary);
+            }
+        }
+
+        Ok(cmd)
+    }
+
+    /// Port of Python get_pre_launch_command (core.py:817-828): resolves
+    /// the pre-launch command and wait flag from the per-app config
+    /// section, falling back to the default section.
+    ///
+    /// Python signature: get_pre_launch_command(self, app_name=""). An
+    /// empty app name behaves like the Python default: the per-app
+    /// section is skipped.
+    pub fn get_pre_launch_command(&self, app_name: &str) -> (Option<String>, bool) {
+        if !app_name.is_empty() {
+            let command = self
+                .lgd
+                .config
+                .get(app_name, "pre_launch_command")
+                .filter(|c| !c.is_empty());
+            let wait = config_getbool(&self.lgd.config, app_name, "pre_launch_wait", false);
+            if let Some(command) = command {
+                return (Some(command), wait);
+            }
+        }
+
+        // try default if no per-game override exists
+        let command = self
+            .lgd
+            .config
+            .get("default", "pre_launch_command")
+            .filter(|c| !c.is_empty());
+        let wait = config_getbool(&self.lgd.config, "default", "pre_launch_wait", false);
+        (command, wait)
+    }
+
+    /// Port of Python get_launch_parameters (core.py:830-936): assembles
+    /// the full launch parameter set for a game.
+    ///
+    /// Python signature: get_launch_parameters(self, app_name,
+    /// offline=False, user=None, extra_args=None, wine_bin=None,
+    /// wine_pfx=None, language=None, wrapper=None,
+    /// disable_wine=False, executable_override=None, crossover_app=None,
+    /// crossover_bottle=None, addon_app_name=None).
+    ///
+    /// Deviations:
+    /// - Missing installed-game info or metadata is an anyhow
+    ///   error; Python raises its own exception types.
+    /// - The metadata-arguments parse warning logs
+    ///   install.launch_parameters as its input even when the failure
+    ///   came from the metadata arguments; this mirrors the Python
+    ///   bug at core.py:887 verbatim.
+    /// - A missing game namespace formats as an empty string in the
+    ///   egl parameters; Python formats None as the literal string None.
+    /// - A missing game namespace or catalog item id aborts the
+    ///   ownership token path with an error; Python would send the
+    ///   literal string None to the ownership token API and fail there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_launch_parameters(
+        &mut self,
+        app_name: &str,
+        offline: bool,
+        user: Option<&str>,
+        extra_args: Option<Vec<String>>,
+        wine_bin: Option<&str>,
+        wine_pfx: Option<&str>,
+        language: Option<&str>,
+        wrapper: Option<&str>,
+        disable_wine: bool,
+        executable_override: Option<&str>,
+        crossover_app: Option<&str>,
+        crossover_bottle: Option<&str>,
+        addon_app_name: Option<&str>,
+    ) -> Result<LaunchParameters> {
+        // core.py:839-840
+        let install = self
+            .lgd
+            .get_installed_game(app_name)
+            .ok_or_else(|| anyhow!("game is not installed: {}", app_name))?;
+        let meta_app_name = addon_app_name
+            .filter(|a| !a.is_empty())
+            .unwrap_or(app_name);
+        let game = self
+            .lgd
+            .get_game_meta(meta_app_name)
+            .ok_or_else(|| anyhow!("no metadata for game: {}", meta_app_name))?;
+
+        // core.py:842-845: disable wine for non-Windows executables.
+        let mut disable_wine = disable_wine;
+        let mut wine_pfx = wine_pfx;
+        let mut wine_bin = wine_bin;
+        if !install.platform.starts_with("Win") {
+            disable_wine = true;
+            wine_pfx = None;
+            wine_bin = None;
+        }
+
+        // core.py:847-849: per-app and default no_wine config.
+        let default_no_wine = config_getbool(&self.lgd.config, "default", "no_wine", false);
+        disable_wine =
+            disable_wine || config_getbool(&self.lgd.config, app_name, "no_wine", default_no_wine);
+
+        // core.py:851-858: game executable and path.
+        let override_exe = executable_override
+            .filter(|e| !e.is_empty())
+            .map(String::from)
+            .or_else(|| self.lgd.config.get(app_name, "override_exe"));
+        let (game_exe, exe_path) = if let Some(override_exe) = override_exe {
+            let game_exe = override_exe.replace('\\', "/");
+            let exe_path = join_os_path(&install.install_path, &game_exe);
+            if !exe_path.exists() {
+                anyhow::bail!("Executable path is invalid: {}", exe_path.display());
+            }
+            (game_exe, exe_path)
+        } else {
+            let game_exe = install
+                .executable
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_string();
+            let exe_path = join_os_path(&install.install_path, &game_exe);
+            (game_exe, exe_path)
+        };
+
+        // core.py:860: working directory is the executable parent.
+        let working_dir = exe_path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        // core.py:862-868
+        let mut params = LaunchParameters {
+            game_parameters: Vec::new(),
+            game_executable: game_exe,
+            game_directory: install.install_path.clone(),
+            launch_command: self
+                .get_app_launch_command(
+                    app_name, wrapper, wine_bin, crossover_app, disable_wine
+                )?
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+            environment: self
+                .get_app_environment(app_name, wine_pfx, crossover_bottle, disable_wine),
+            working_directory: working_dir,
+            user_parameters: Vec::new(),
+            egl_parameters: Vec::new(),
+            pre_launch_command: String::new(),
+            pre_launch_wait: false,
+        };
+
+        // core.py:870-873: pre-launch command.
+        let (pre_launch_command, pre_launch_wait) = self.get_pre_launch_command(app_name);
+        if let Some(command) = pre_launch_command {
+            params.pre_launch_command = command;
+            params.pre_launch_wait = pre_launch_wait;
+        }
+
+        // core.py:875-880: predefined launch parameters from the install.
+        if !install.launch_parameters.is_empty() {
+            match shlex_split_nonposix(&install.launch_parameters) {
+                Ok(parts) => params
+                    .game_parameters
+                    .extend(parts.into_iter().map(Value::String)),
+                Err(e) => warn!(
+                    "Parsing predefined launch parameters failed with: {:?}, input: {}",
+                    e,
+                    install.launch_parameters
+                ),
+            }
+        }
+
+        // core.py:882-887: metadata additional command line.
+        if let Some(meta_args) = game.additional_command_line().filter(|a| !a.is_empty()) {
+            match shlex_split_nonposix(meta_args.trim()) {
+                Ok(parts) => params
+                    .game_parameters
+                    .extend(parts.into_iter().map(Value::String)),
+                // The Python bug at core.py:887 logs the predefined
+                // parameters as the input here; kept verbatim.
+                Err(e) => warn!(
+                    "Parsing metadata launch parameters failed with: {:?}, input: {}",
+                    e,
+                    install.launch_parameters
+                ),
+            }
+        }
+
+        // core.py:889-894: game token, offline branch.
+        let mut game_token = String::new();
+        if !offline {
+            info!("Getting authentication token...");
+            let token_data = self.egs.get_game_token()?;
+            game_token = json_key(&token_data, "code")?
+                .as_str()
+                .ok_or_else(|| anyhow!("game token response has no code"))?
+                .to_string();
+        } else if !install.can_run_offline {
+            warn!("Game is not approved for offline use and may not work correctly.");
+        }
+
+        // game.namespace feeds the ownership token path and -epicsandboxid.
+        let namespace = game.namespace().unwrap_or_default();
+
+        // core.py:896-897: account id and display name.
+        let account_id = {
+            let userdata = self
+                .lgd
+                .userdata()
+                .ok_or_else(|| anyhow!("userdata is not available"))?;
+            json_key(userdata, "account_id")?
+                .as_str()
+                .ok_or_else(|| anyhow!("userdata has no account_id"))?
+                .to_string()
+        };
+        let user_name = match user.filter(|u| !u.is_empty()) {
+            Some(name) => name.to_string(),
+            None => {
+                let userdata = self
+                    .lgd
+                    .userdata()
+                    .ok_or_else(|| anyhow!("userdata is not available"))?;
+                json_key(userdata, "displayName")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("userdata has no displayName"))?
+                    .to_string()
+            }
+        };
+
+        // core.py:899-904: EGL authentication parameters.
+        params.egl_parameters.extend([
+            Value::String("-AUTH_LOGIN=unused".to_string()),
+            Value::String(format!("-AUTH_PASSWORD={}", game_token)),
+            Value::String("-AUTH_TYPE=exchangecode".to_string()),
+            Value::String(format!("-epicapp={}", app_name)),
+            Value::String("-epicenv=Prod".to_string()),
+        ]);
+
+        // core.py:906-912: ownership token for games that require it.
+        if install.requires_ot && !offline {
+            info!("Getting ownership token.");
+            let catalog_item_id = game
+                .catalog_item_id()
+                .ok_or_else(|| anyhow!("game metadata has no catalog item id"))?;
+            let ovt = self.egs.get_ownership_token(&namespace, &catalog_item_id)?;
+            let ovt_path = self
+                .lgd
+                .get_tmp_path()
+                .join(format!("{}{}.ovt", namespace, catalog_item_id));
+            std::fs::write(&ovt_path, &ovt)?;
+            params
+                .egl_parameters
+                .push(Value::String(format!("-epicovt={}", ovt_path.display())));
+        }
+
+        // core.py:914-916: language code, config then parameter then system.
+        let language_code = self
+            .lgd
+            .config
+            .get(app_name, "language")
+            .or_else(|| language.map(String::from))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| self.language_code.clone());
+
+        // core.py:918-924: EGL portal parameters.
+        params.egl_parameters.extend([
+            Value::String("-EpicPortal".to_string()),
+            Value::String(format!("-epicusername={}", user_name)),
+            Value::String(format!("-epicuserid={}", account_id)),
+            Value::String(format!("-epiclocale={}", language_code)),
+            Value::String(format!("-epicsandboxid={}", namespace)),
+        ]);
+
+        // core.py:926-928: sidecar deployment id.
+        if let Some(sidecar) = game.sidecar.as_ref() {
+            if let Some(deployment_id) = sidecar
+                .config
+                .get("deploymentId")
+                .and_then(|v| v.as_str())
+                .filter(|d| !d.is_empty())
+            {
+                params
+                    .egl_parameters
+                    .push(Value::String(format!("-epicdeploymentid={}", deployment_id)));
+            }
+        }
+
+        // core.py:930-931: user supplied extra arguments.
+        if let Some(extra_args) = extra_args {
+            params
+                .user_parameters
+                .extend(extra_args.into_iter().map(Value::String));
+        }
+
+        // core.py:933-934: start_params config section.
+        if let Some(config_args) = self
+            .lgd
+            .config
+            .get(app_name, "start_params")
+            .filter(|a| !a.is_empty())
+        {
+            let parsed = shlex_split_posix(config_args.trim())?;
+            params.user_parameters.extend(parsed.into_iter().map(Value::String));
+        }
+
+        Ok(params)
+    }
+
+    /// Port of Python get_origin_uri (core.py:938-956): builds the
+    /// link2ea launch URI for an Origin / EA App title.
+    ///
+    /// Python signature: get_origin_uri(self, app_name, offline=False).
+    ///
+    /// Deviations:
+    /// - The metadata key is the literal AdditionalCommandline spelled at
+    ///   core.py:952, which differs in case from the AdditionalCommandLine
+    ///   key used by Game::additional_command_line at core.py:882; both
+    ///   spellings are kept verbatim.
+    /// - A non-string AdditionalCommandline value is treated as absent;
+    ///   Python would fail inside parse_qsl.
+    pub fn get_origin_uri(&mut self, app_name: &str, offline: bool) -> Result<String> {
+        // core.py:939
+        let token = if offline {
+            "0".to_string()
+        } else {
+            let token_data = self.egs.get_game_token()?;
+            json_key(&token_data, "code")?
+                .as_str()
+                .ok_or_else(|| anyhow!("game token response has no code"))?
+                .to_string()
+        };
+
+        // core.py:941-942
+        let (user_name, account_id) = {
+            let userdata = self
+                .lgd
+                .userdata()
+                .ok_or_else(|| anyhow!("userdata is not available"))?;
+            (
+                json_key(userdata, "displayName")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("userdata has no displayName"))?
+                    .to_string(),
+                json_key(userdata, "account_id")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("userdata has no account_id"))?
+                    .to_string(),
+            )
+        };
+
+        // core.py:943-949
+        let mut parameters: Vec<(String, String)> = vec![
+            ("AUTH_PASSWORD".to_string(), token),
+            ("AUTH_TYPE".to_string(), "exchangecode".to_string()),
+            ("epicusername".to_string(), user_name),
+            ("epicuserid".to_string(), account_id),
+            ("epiclocale".to_string(), self.language_code.clone()),
+        ];
+
+        // core.py:951-954
+        let game = self
+            .get_game(app_name, false, Some("Windows"))?
+            .ok_or_else(|| anyhow!("no metadata for game: {}", app_name))?;
+        let extra_args = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|v| v.get("AdditionalCommandline"))
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        if let Some(extra_args) = extra_args {
+            parameters.extend(parse_qsl(extra_args));
+        }
+
+        // core.py:956
+        Ok(format!("link2ea://launchgame/{}?{}", app_name, urlencode(&parameters)))
+    }
+
+    /// Port of Python get_ubisoft_uri (core.py:958-977): builds the
+    /// uplay launch URI for a Ubisoft title.
+    ///
+    /// Python signature: get_ubisoft_uri(self, app_name, offline=False).
+    ///
+    /// Deviations:
+    /// - Same AdditionalCommandline case note as get_origin_uri.
+    /// - A non-string GameID value falls back to the app name; Python
+    ///   would interpolate the non-string value into the URI.
+    pub fn get_ubisoft_uri(&mut self, app_name: &str, offline: bool) -> Result<String> {
+        // core.py:959
+        let token = if offline {
+            "0".to_string()
+        } else {
+            let token_data = self.egs.get_game_token()?;
+            json_key(&token_data, "code")?
+                .as_str()
+                .ok_or_else(|| anyhow!("game token response has no code"))?
+                .to_string()
+        };
+
+        // core.py:961-962
+        let (user_name, account_id) = {
+            let userdata = self
+                .lgd
+                .userdata()
+                .ok_or_else(|| anyhow!("userdata is not available"))?;
+            (
+                json_key(userdata, "displayName")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("userdata has no displayName"))?
+                    .to_string(),
+                json_key(userdata, "account_id")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("userdata has no account_id"))?
+                    .to_string(),
+            )
+        };
+
+        // core.py:963-969
+        let mut parameters: Vec<(String, String)> = vec![
+            ("AUTH_PASSWORD".to_string(), token),
+            ("AUTH_TYPE".to_string(), "exchangecode".to_string()),
+            ("epicusername".to_string(), user_name),
+            ("epicuserid".to_string(), account_id),
+            ("epiclocale".to_string(), self.language_code.clone()),
+        ];
+
+        let game = self
+            .get_game(app_name, false, Some("Windows"))?
+            .ok_or_else(|| anyhow!("no metadata for game: {}", app_name))?;
+
+        // core.py:972: the GameID custom attribute overrides the app name.
+        let game_id = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|v| v.get("GameID"))
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(app_name);
+
+        // core.py:973-975
+        let extra_args = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|v| v.get("AdditionalCommandline"))
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        if let Some(extra_args) = extra_args {
+            parameters.extend(parse_qsl(extra_args));
+        }
+
+        // core.py:977
+        Ok(format!("uplay://launch/{}?{}", game_id, urlencode(&parameters)))
     }
 }
