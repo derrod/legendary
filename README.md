@@ -34,16 +34,36 @@ it has to be run from a terminal (e.g. PowerShell)
 
 - Linux, Windows (8.1+), or macOS (12.0+)
   + 32-bit operating systems are not supported
-- python 3.10+ (64-bit)
-  + (Windows) `pythonnet` is not yet compatible with 3.14+
-- PyPI packages:
-  + `requests`
-  + (optional) `pywebview` for webview-based login
-  + (optional) `uv` for setup/building
+- To build from source: a Rust stable toolchain (rustup + cargo, edition 2021)
+- To run a prebuilt binary: nothing else — the binary is statically linked
 
 **Note:** Running Windows applications on Linux or macOS requires [Wine](https://www.winehq.org/).
 
 ## How to run/install
+
+### Prebuilt Standalone Binary (Windows, macOS, and Linux)
+
+Download the `legendary` or `legendary.exe` binary from [the latest release](https://github.com/derrod/legendary/releases/latest)
+and move it to somewhere in your `$PATH`/`%PATH%`. Don't forget to `chmod +x` it on Linux/macOS.
+
+The binaries are built with Cargo and run standalone without any Python installation.
+
+### From source (any platform)
+
+Prerequisites: [Rust](https://www.rust-lang.org/tools/install) (stable toolchain, includes Cargo).
+
+```bash
+git clone https://github.com/derrod/legendary.git
+cd legendary
+cargo build --release
+```
+
+The binary lands in `target/release/legendary` (Windows: `target\release\legendary.exe`).
+To install it onto your `PATH`:
+
+```bash
+cargo install --path .
+```
 
 ### Package Manager (Linux)
 
@@ -56,80 +76,16 @@ Currently this includes
 [Gentoo](https://github.com/derrod/legendary/wiki/Available-Linux-Packages#gentoo)
 but more will be available in the future.
 
-Note that since packages are maintained by third parties it may take a bit for them to be updated to the latest version.
-If you always want to have the latest features and fixes available then using the PyPI distribution is recommended.
+Note that these packages are maintained by third parties and may lag behind this Rust rewrite;
+building from source (above) always gives you the latest.
 
-### Prebuilt Standalone Binary (Windows, macOS, and Linux)
-
-Download the `legendary` or `legendary.exe` binary from [the latest release](https://github.com/derrod/legendary/releases/latest)
-and move it to somewhere in your `$PATH`/`%PATH%`. Don't forget to `chmod +x` it on Linux/macOS.
-
-The Windows .exe and Linux/macOS executable were created with PyInstaller and will run standalone even without python being installed.
-Note that on Linux glibc >= 2.25 is required, so older distributions such as Ubuntu 16.04 or Debian stretch will not work.
-
-### Python Package (any)
-
-#### Prerequisites
-
-To prevent problems with permissions during installation, please upgrade your `pip` by running `python -m pip install -U pip --user`. 
-
-> **Tip:** You may need to replace `python` in the above command with `python3` on Linux/macOS, or `py -3` on Windows.
-
-#### Installation from PyPI (recommended)
-
-Legendary is available on [PyPI](https://pypi.org/project/legendary-gl/), to install simply run:
-
-Note: `uv pip` may be used as a substitute to `pip` in the below commands
+### Development / testing
 
 ```bash
-pip install legendary-gl
+cargo build        # debug build
+cargo test --lib   # unit tests
+cargo clippy       # lint
 ```
-
-Optionally if logging in via an embedded web view is desired also run
-```bash
-pip install legendary-gl[webview]
-```
-On Linux this may also require installing a supported web engine and its python bindings.  
-Ubunutu example:
-```bash
-sudo apt install python3-gi-cairo
-pip install legendary-gl[webview]
-```
-
-Alternatively `pip install legendary-gl[webview_gtk]` or `pip install pywebview[gtk]` will work
-but may require manually installing dependencies needed to build `PyGObject`.
-
-**Note:** Using pywebview's Qt engine may not work correctly. Using pywebview is currently unsupported on macOS.
-
-#### Manually from the repo
-
-- Install uv
-- Clone the git repository and cd into it
-- Run `uv sync --no-editable`
-
-#### Ubuntu 20.04 example
-
-`uv` has various methods of installation. See <https://docs.astral.sh/uv/getting-started/installation/> and choose one.
-
-````bash
-git clone https://github.com/derrod/legendary.git
-cd legendary
-uv sync --no-editable
-````
-
-If the `legendary` executable is not available after installation, you may need to configure your `PATH` correctly. You can do this by running the command: 
-
-```bash
-echo 'export PATH=$PATH:~/.local/bin' >> ~/.profile && source ~/.profile
-```
-
-### Directly from the repo (for dev/testing)
-
-- Install uv
-- cd into the repository
-- Run `uv sync`
-
-This installs `legendary` in "editable" mode - any changes to the source code will take effect next time the `legendary` executable runs.
 
 ## Quickstart
 

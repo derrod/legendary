@@ -8,68 +8,23 @@ jobs:
   build:
     uses: ./.github/workflows/build-base.yml
 
-  pypi:
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      UV_SYSTEM_PYTHON: 1
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version-file: "pyproject.toml"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-
-      - name: Build
-        run: uv build
-
-      - name: Publish
-        run: uv publish
-
+  # The Python release published to PyPI; the Rust port attaches release
+  # binaries to the GitHub release instead (crates.io publishing is skipped —
+  # the `legendary` crate name is taken upstream).
   release:
+    needs: build
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    runs-on: ubuntu-slim
-    needs: [build, pypi]
     steps:
-      - name: Download builds
-        uses: actions/download-artifact@v8
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: legendary-*
+        merge-multiple: true
 
-      - name: Setup distribution dir
-        run: mkdir dist
-
-      - name: Copy binaries
-        run: |
-          oses=("Linux" "macOS" "Windows")
-          arches=("X64" "ARM64")
-          for os in ${oses[@]}; do
-            for arch in ${arches[@]}; do
-                file="./$os-$arch-package/legendary"*
-                if [ -f $file ]; then
-                    filename=$(basename $file)
-                    ext=${filename#*.}
-                    if [[ "$ext" == "$filename" ]]; then
-                        ext=""
-                    else
-                        ext=".$ext"
-                    fi
-                    cp $file "./dist/legendary_${os,}_${arch,,}$ext"
-                fi
-            done
-          done
-
-      - name: Package macOS zip
-        working-directory: dist
-        run: 7z a legendary_macOS.zip legendary_macOS_*
-
-      - name: Create draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" --repo "${{ github.server_url }}/${{ github.repository }}" --draft --generate-notes --verify-tag ./dist/legendary*
+    - name: Create GitHub release
+      uses: softprops/action-gh-release@v2
+      with:
+        files: |
+          legendary
+          legendary.exe

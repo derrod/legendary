@@ -1,4 +1,4 @@
-name: Python
+name: Rust CI
 
 on:
   push:

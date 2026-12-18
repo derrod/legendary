@@ -221,7 +221,9 @@ impl Iterator for ValidateFiles {
     type Item = (VerifyResult, String, String, u64);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.index < self.entries.len() {
+        // clippy never_loop: every body path returns, so this is an `if`
+        // (the iterator yields one entry per call).
+        if self.index < self.entries.len() {
             let (file_path, file_hash) = self.entries[self.index].clone();
             self.index += 1;
 
