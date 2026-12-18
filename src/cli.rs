@@ -2752,9 +2752,701 @@ impl LegendaryCLI {
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 4 (install/download/update/repair).
-    pub fn install_game(&mut self, _args: &InstallArgs) -> Result<()> {
+    /// Port of cli.py:844-1156 install_game, covering the install, download,
+    /// update and repair subcommands (the latter three are clap aliases; see
+    /// invoked_install_subcommand).
+    ///
+    /// Deviations:
+    /// - Python mutates the argparse namespace (app_name, platform,
+    ///   no_install, repair_mode, install_tag, yes) and recurses into itself
+    ///   for DLC installs. This port keeps InstallArgs immutable and threads
+    ///   the effective values through install_game_impl (input name and yes)
+    ///   plus local mutable copies (no_install, repair_mode, platform,
+    ///   install_tag).
+    /// - clap does not report which alias matched, so the invoked subcommand
+    ///   is detected from argv (invoked_install_subcommand).
+    /// - The installed-data lock is reentrant per process
+    ///   (LGDLFS::lock_installed returns true while held), so recursive DLC
+    ///   installs do not fail on it.
+    /// - Malformed DLC metadata (missing mainGameItem/releaseInfo/appId)
+    ///   raises KeyError/IndexError in Python; here it is error + exit(1).
+    /// - cli.py:1031 dereferences old_igame without a None check
+    ///   (AttributeError in Python); guarded here.
+    /// - verify_game is still a section-5 stub: the repair-mode verify call
+    ///   cannot pass print_command/repair_mode/repair_online (cli.py:933)
+    ///   yet; section 5 must restore those semantics. Any verify error is
+    ///   mapped to the cli.py:935 missing-manifest message (Python catches
+    ///   only ValueError).
+    /// - dlm.logging_queue (cli.py:1083) has no counterpart (see
+    ///   setup_threaded_logging); DLManager logs through the DLM target.
+    /// - Python never consumes the status queue (cli.py:989 todo). It is
+    ///   wired here anyway and drained by a background thread that logs
+    ///   UIUpdate at debug level; user-visible progress comes from
+    ///   DLManager itself (info-level DLM logs).
+    /// - --dl-timeout defaults to 10 s here (Python passes None, i.e. no
+    ///   timeout, despite the documented default).
+    /// - The compression-savings division guards against a zero
+    ///   uncompressed size (Python raises ZeroDivisionError).
+    /// - exit(0)/exit(1) stay std::process::exit (module docs).
+    pub fn install_game(&mut self, args: &InstallArgs) -> Result<()> {
+        self.install_game_impl(args, &args.app_name, self.yes)
+    }
+
+    /// The install/download/update/repair flow. app_name_input is the
+    /// effective args.app_name for this invocation (the aliased name at the
+    /// top level, a DLC app name for the recursive DLC installs) and yes
+    /// mirrors the global -y/--yes flag Python reads from the namespace.
+    fn install_game_impl(&mut self, args: &InstallArgs, app_name_input: &str, yes: bool) -> Result<()> {
+        // cli.py:850: resolve aliases on every invocation, as Python does.
+        let app_name = self.resolve_aliases(app_name_input);
+
+        // cli.py:845-848
+        if !self.core.lgd.lock_installed() {
+            error!("Failed to acquire installed data lock, only one instance of Legendary may install/import/move applications at a time.");
+            return Ok(());
+        }
+
+        let mut no_install = args.no_install;
+        let mut repair_mode = args.repair_mode;
+        let mut platform = args.platform.clone();
+        let mut repair_file: Option<PathBuf> = None;
+
+        // cli.py:851-856: adopt the installed platform and force repair mode
+        // for games that still need verification.
+        if self.core.is_installed(&app_name) {
+            if let Some(installed) = self.core.get_installed_game(&app_name, false) {
+                platform = Some(installed.platform);
+                if installed.needs_verification && !args.repair_mode {
+                    info!("Game needs to be verified before updating, switching to repair mode...");
+                    repair_mode = true;
+                }
+            }
+        }
+
+        // cli.py:858-865: download implies --no-install; repair (alias or
+        // flag) switches into repair mode.
+        let subcommand = Self::invoked_install_subcommand();
+        if subcommand.as_deref() == Some("download") {
+            info!("Setting --no-install flag since {:?} command was used", "download");
+            no_install = true;
+        } else if subcommand.as_deref() == Some("repair") || repair_mode {
+            repair_mode = true;
+            // cli.py:864: args.no_install = args.repair_and_update is False
+            no_install = !args.repair_and_update;
+            repair_file = Some(self.core.lgd.get_tmp_path().join(format!("{}.repair", app_name)));
+        }
+
+        // cli.py:867-869
+        if !self.core.login(false)? {
+            error!("Login failed! Cannot continue with download process.");
+            std::process::exit(1);
+        }
+
+        // cli.py:871-872: file filters imply a download-only run.
+        if !args.prefix.is_empty() || !args.file_exclude_prefix.is_empty() {
+            no_install = true;
+        }
+
+        // cli.py:874-877
+        if args.update_only && !self.core.is_installed(&app_name) {
+            error!("Update requested for {:?}, but app not installed!", app_name);
+            std::process::exit(1);
+        }
+
+        // cli.py:879-884
+        let mut game = match self.core.get_game(&app_name, true, platform.as_deref())? {
+            Some(game) => game,
+            None => {
+                error!("Could not find {:?} in list of available games, did you type the name correctly?", app_name);
+                std::process::exit(1);
+            }
+        };
+
+        // cli.py:886-891: third-party store titles are not installable here.
+        if let Some(store) = game.third_party_store() {
+            error!("The selected title has to be installed via a third-party store: {}", store);
+            if game.is_origin_game() {
+                info!("For Origin games use {:?} to activate and/or run the game.", format!("legendary launch --origin {}", app_name));
+            }
+            std::process::exit(0);
+        }
+
+        // cli.py:893-905: platform fallback handling.
+        let platform_label = platform.clone().unwrap_or_else(|| "None".to_string());
+        let platform_available = platform
+            .as_deref()
+            .map_or(false, |value| game.asset_infos.contains_key(value));
+        if !platform_available {
+            if !no_install {
+                let fallback_enabled = self
+                    .core
+                    .lgd
+                    .config
+                    .get("Legendary", "install_platform_fallback")
+                    .and_then(|value| strtobool(&value).ok())
+                    .map_or(true, |value| value == 1);
+                if fallback_enabled {
+                    warn!("App has no asset for platform {:?}, falling back to {:?}.", platform_label, "Windows");
+                    platform = Some("Windows".to_string());
+                } else {
+                    error!("No app asset found for platform {:?}, run {:?} and make sure the app is available for the specified platform.", platform_label, format!("legendary info --platform {}", platform_label));
+                    std::process::exit(1);
+                }
+            } else {
+                warn!("No asset found for platform {:?}, trying anyway since --no-install is set.", platform_label);
+            }
+        }
+
+        // cli.py:907-918: DLC installs need their base game.
+        let mut base_game: Option<Game> = None;
+        if game.is_dlc() {
+            info!("Install candidate is DLC");
+            let base_app = game
+                .metadata
+                .get("mainGameItem")
+                .and_then(|item| item.get("releaseInfo"))
+                .and_then(|release| release.as_array())
+                .and_then(|releases| releases.first())
+                .and_then(|release| release.get("appId"))
+                .and_then(|app_id| app_id.as_str())
+                .map(|value| value.to_string());
+            let base_app = match base_app {
+                Some(name) => name,
+                None => {
+                    // Python raises KeyError/IndexError on malformed metadata.
+                    error!("DLC {:?} has no mainGameItem.releaseInfo[0].appId in its metadata.", game.app_name);
+                    std::process::exit(1);
+                }
+            };
+            // cli.py:910: no platform passed, so Python defaults to Windows.
+            base_game = self.core.get_game(&base_app, false, Some("Windows"))?;
+            // cli.py:912-916: download mode does not care about the base game.
+            if !self.core.is_installed(&base_app) && !no_install {
+                error!("Base game {:?} is not installed!", base_app);
+                std::process::exit(1);
+            }
+        }
+
+        // cli.py:920-940: repair-mode prerequisites.
+        if repair_mode {
+            if !self.core.is_installed(&game.app_name) {
+                error!("Game {:?} ({:?}) is not installed!", game.app_title, game.app_name);
+                std::process::exit(0);
+            }
+
+            let repair_path = repair_file.clone().unwrap_or_default();
+            if !repair_path.exists() {
+                info!("Game has not been verified yet.");
+                if !yes {
+                    let prompt = format!("Verify {:?} now ({:?} will abort repair)?", game.app_name, "no");
+                    if !get_boolean_choice(&prompt, true).unwrap_or(false) {
+                        println!("Aborting...");
+                        std::process::exit(0);
+                    }
+                }
+
+                // cli.py:932-938: Python passes print_command=False,
+                // repair_mode=True and repair_online=args.repair_and_update;
+                // the section-5 verify_game stub only accepts VerifyArgs.
+                let verify_args = VerifyArgs {
+                    app_name: game.app_name.clone(),
+                };
+                if self.verify_game(&verify_args).is_err() {
+                    error!("To repair a game with a missing manifest you must run the command with {:?}. However this will redownload any file that does not match the current hash in its entirety.", "--repair-and-update");
+                    return Ok(());
+                }
+            } else {
+                info!("Using existing repair file: {}", repair_path.display());
+            }
+        }
+
+        // cli.py:942-986: selective download (SDL) handling.
+        let mut install_tag = args.install_tag.clone();
+        let mut sdl_enabled = install_tag.is_empty() && !game.is_dlc();
+        let mut config_tags = self.core.lgd.config.get(&game.app_name, "install_tags");
+        let config_disable_sdl = self
+            .core
+            .lgd
+            .config
+            .get(&game.app_name, "disable_sdl")
+            .and_then(|value| strtobool(&value).ok())
+            .map_or(false, |value| value == 1);
+
+        // cli.py:946-959: config flag management.
+        if config_disable_sdl && args.reset_sdl && !args.disable_sdl {
+            self.core.lgd.config.remove_option(&game.app_name, "disable_sdl");
+        } else if !config_disable_sdl && args.disable_sdl {
+            info!("Clearing install tags from config and disabling SDL for title.");
+            if config_tags.is_some() {
+                self.core.lgd.config.remove_option(&game.app_name, "install_tags");
+                config_tags = None;
+            }
+            self.core.lgd.config.set(&game.app_name, "disable_sdl", Some("true"));
+            sdl_enabled = false;
+        } else if config_disable_sdl || args.disable_sdl {
+            sdl_enabled = false;
+        }
+
+        // cli.py:961-986: prompt for, save, or reuse install tags.
+        let sdl_name = if sdl_enabled {
+            crate::utils::selective_dl::get_sdl_appname(&game.app_name).map(|value| value.to_string())
+        } else {
+            None
+        };
+        if sdl_name.is_some() {
+            let sdl_name = sdl_name.unwrap_or_default();
+            if !self.core.is_installed(&game.app_name) || config_tags.is_none() || args.reset_sdl {
+                let sdl_data = self.core.get_sdl_data(&sdl_name, platform.as_deref())?;
+                // cli.py:964: a falsy (empty) dict means no data.
+                let sdl_data = sdl_data.filter(|data| data.as_object().map_or(false, |object| !object.is_empty()));
+                if let Some(sdl_data) = sdl_data {
+                    if args.skip_sdl {
+                        install_tag = vec![String::new()];
+                        if let Some(required) = sdl_data
+                            .get("__required")
+                            .and_then(|required| required.get("tags"))
+                            .and_then(|tags| tags.as_array())
+                        {
+                            install_tag.extend(json_list_to_strings(required));
+                        }
+                    } else {
+                        install_tag = crate::utils::cli::sdl_prompt(&sdl_data, &game.app_title);
+                    }
+                    self.core.lgd
+                        .config
+                        .set(&game.app_name, "install_tags", Some(&install_tag.join(",")));
+                } else {
+                    error!("Unable to get SDL data for {}", sdl_name);
+                }
+            } else if let Some(tags) = config_tags.as_deref() {
+                install_tag = tags.split(',').map(|tag| tag.to_string()).collect();
+            }
+        } else if !install_tag.is_empty() && !game.is_dlc() && !no_install {
+            // cli.py:976-979
+            let joined = install_tag.join(",");
+            info!("Saving install tags for {:?} to config: {}", game.app_name, joined);
+            self.core.lgd.config.set(&game.app_name, "install_tags", Some(&joined));
+        } else if !game.is_dlc() {
+            // cli.py:980-986 (Python truthiness: an empty config value is skipped)
+            let tags = config_tags.as_deref().unwrap_or("");
+            if !tags.is_empty() && args.reset_sdl {
+                info!("Clearing install tags from config.");
+                self.core.lgd.config.remove_option(&game.app_name, "install_tags");
+            } else if !tags.is_empty() {
+                info!("Using install tags from config: {}", tags);
+                install_tag = tags.split(',').map(|tag| tag.to_string()).collect();
+            }
+        }
+
+        // cli.py:988-1010: prepare the download (analysis + manager).
+        info!("Preparing download for {:?} ({})...", game.app_title, game.app_name);
+
+        // The status queue is unwired in Python (cli.py:989 todo); wire it
+        // anyway and drain updates in the background at debug level.
+        let (status_tx, status_rx) = std::sync::mpsc::channel::<crate::models::downloading::UIUpdate>();
+        let status_handle = std::thread::spawn(move || {
+            while let Ok(update) = status_rx.recv() {
+                debug!(
+                    target: "DLM",
+                    "Status update: {:.2}%, download {:.2} MiB/s (decompressed), write {:.2} MiB/s, read {:.2} MiB/s, memory {:.2} MiB, current file {:?}",
+                    update.progress,
+                    update.download_speed / 1024.0 / 1024.0,
+                    update.write_speed / 1024.0 / 1024.0,
+                    update.read_speed / 1024.0 / 1024.0,
+                    update.memory_usage / 1024.0 / 1024.0,
+                    update.current_filename
+                );
+            }
+        });
+
+        let file_prefix_filter = if args.prefix.is_empty() {
+            None
+        } else {
+            Some(args.prefix.clone())
+        };
+        let file_exclude_filter = if args.file_exclude_prefix.is_empty() {
+            None
+        } else {
+            Some(args.file_exclude_prefix.clone())
+        };
+        let file_install_tag = if install_tag.is_empty() {
+            None
+        } else {
+            Some(install_tag.clone())
+        };
+
+        let (mut dlm, analysis, mut igame) = self.core.prepare_download(
+            &mut game,
+            base_game.as_ref(),
+            args.base_path.as_deref().unwrap_or(""),
+            args.shared_memory.unwrap_or(0) as i64,
+            args.max_workers.unwrap_or(0) as usize,
+            args.force,
+            args.disable_patching,
+            args.game_folder.as_deref().unwrap_or(""),
+            args.override_manifest.as_deref().unwrap_or(""),
+            args.override_old_manifest.as_deref().unwrap_or(""),
+            args.override_base_url.as_deref().unwrap_or(""),
+            platform.as_deref().unwrap_or("Windows"),
+            file_prefix_filter,
+            file_exclude_filter,
+            file_install_tag,
+            args.order_opt,
+            args.dl_timeout.unwrap_or(10) as f64,
+            repair_mode,
+            args.repair_and_update,
+            args.disable_delta,
+            args.override_delta_manifest.as_deref().unwrap_or(""),
+            "", // egl_guid: cli.py:991 passes none (the core default is empty).
+            args.preferred_cdn.as_deref(),
+            args.disable_https,
+            args.bind_ip.as_deref(),
+            Some(status_tx),
+        )?;
+
+        // cli.py:1012-1040: nothing to download.
+        if analysis.dl_size == 0 {
+            let mut old_igame = self.core.get_installed_game(&game.app_name, false);
+            info!("Download size is 0, the game is either already up to date or has not changed. Exiting...");
+            if let Some(ref mut old) = old_igame {
+                // cli.py:1016-1022
+                if repair_mode {
+                    if let Some(ref path) = repair_file {
+                        if path.exists() {
+                            if old.needs_verification {
+                                old.needs_verification = false;
+                                self.core.install_game(old)?;
+                            }
+                            debug!("Removing repair file.");
+                            if let Err(err) = std::fs::remove_file(path) {
+                                warn!("Failed to remove repair file {:?}: {:?}", path, err);
+                            }
+                        }
+                    }
+                }
+            }
+            // cli.py:1024-1029: reinstall when install tags changed.
+            if let Some(ref mut old) = old_igame {
+                if old.install_tags != igame.install_tags {
+                    old.install_tags = igame.install_tags.clone();
+                    info!("Deleting now untagged files.");
+                    self.core.uninstall_tag(old)?;
+                    self.core.install_game(old)?;
+                }
+            }
+            // cli.py:1031-1033 (Python lacks the None check; guarded here).
+            if let Some(ref old) = old_igame {
+                if !old.install_tags.is_empty() {
+                    self.core.lgd.config
+                        .set(&game.app_name, "install_tags", Some(&old.install_tags.join(",")));
+                    self.core.lgd.save_config()?;
+                }
+            }
+            // cli.py:1035-1038: version-only bumps still need a reinstall.
+            if let Some(ref mut old) = old_igame {
+                if old.version != igame.version {
+                    old.version = igame.version.clone();
+                    self.core.install_game(old)?;
+                }
+            }
+            std::process::exit(0);
+        }
+
+        // cli.py:1042-1049: size report.
+        info!(
+            "Install size: {:.2} MiB",
+            analysis.install_size as f64 / 1024.0 / 1024.0
+        );
+        // cli.py:1043: Python raises ZeroDivisionError on a zero size.
+        let compression = if analysis.uncompressed_dl_size > 0 {
+            (1.0 - analysis.dl_size as f64 / analysis.uncompressed_dl_size as f64) * 100.0
+        } else {
+            0.0
+        };
+        info!(
+            "Download size: {:.2} MiB (Compression savings: {:.1}%)",
+            analysis.dl_size as f64 / 1024.0 / 1024.0,
+            compression
+        );
+        info!(
+            "Reusable size: {:.2} MiB (chunks) / {:.2} MiB (unchanged / skipped)",
+            analysis.reuse_size as f64 / 1024.0 / 1024.0,
+            analysis.unchanged as f64 / 1024.0 / 1024.0
+        );
+        info!("Downloads are resumable, you can interrupt the download with CTRL-C and resume it using the same command later on.");
+
+        // cli.py:1051-1053
+        let res = LegendaryCore::check_installation_conditions(
+            &analysis,
+            &igame,
+            &game,
+            self.core.is_installed(&app_name),
+            args.ignore_space,
+        )?;
+
+        // cli.py:1055-1069: print and act on the condition results.
+        let mut warnings: Vec<String> = res.warnings.unwrap_or_default().into_iter().collect();
+        let mut failures: Vec<String> = res.failures.unwrap_or_default().into_iter().collect();
+        warnings.sort();
+        failures.sort();
+        if !warnings.is_empty() || !failures.is_empty() {
+            println!("\nInstallation requirements check returned the following results:");
+        }
+        if !warnings.is_empty() {
+            for warning in &warnings {
+                println!(" - Warning: {}", warning);
+            }
+            if failures.is_empty() {
+                println!();
+            }
+        }
+        if !failures.is_empty() {
+            for failure in &failures {
+                println!(" ! Failure: {}", failure);
+            }
+            println!();
+            error!("Installation cannot proceed, exiting.");
+            std::process::exit(1);
+        }
+
+        // cli.py:1071-1072
+        if let Some(tip_text) = Self::format_game_tip(self.core.get_game_tip(&igame.app_name)?) {
+            println!("\nThis game may have compatibility issues or require additional setup, see: {}\n", tip_text);
+        }
+
+        // cli.py:1074-1077
+        if !yes {
+            let prompt = format!("Do you wish to install {:?}?", igame.title);
+            if !get_boolean_choice(&prompt, true).unwrap_or(false) {
+                println!("Aborting...");
+                std::process::exit(0);
+            }
+        }
+
+        // cli.py:1079-1093: run the download manager.
+        let start_time = std::time::Instant::now();
+        // cli.py:1083: dlm.logging_queue has no counterpart in this port.
+        dlm.proc_debug = args.dlm_debug;
+        if let Err(err) = dlm.run() {
+            let elapsed = start_time.elapsed().as_secs_f64();
+            info!("Installation failed after {:.2} seconds.", elapsed);
+            warn!("The following exception occurred while waiting for the downloader to finish: {:?}. Try restarting the process, the resume file will be used to start where it failed. If it continues to fail please open an issue on GitHub.", err);
+            // Python falls through without a nonzero exit code here.
+            drop(dlm);
+            let _ = status_handle.join();
+            return Ok(());
+        }
+        let end_time = start_time.elapsed();
+
+        // cli.py:1094-1155: post-install work.
+        if !no_install {
+            // cli.py:1097-1099
+            if game.supports_cloud_saves() || game.supports_mac_cloud_saves() {
+                if let Some(save_path) = args.save_path.clone() {
+                    igame.save_path = Some(save_path);
+                }
+            }
+
+            // cli.py:1101-1103
+            let postinstall = self.core.install_game(&mut igame)?;
+            if postinstall.as_object().map_or(false, |object| !object.is_empty()) {
+                self.handle_postinstall(&postinstall, &igame, yes)?;
+            }
+
+            // cli.py:1105-1126: offer the DLCs. Python passes no platform,
+            // so core.get_dlc_for_game defaults to Windows.
+            let dlcs = self.core.get_dlc_for_game(&game.app_name, Some("Windows"))?;
+            if !dlcs.is_empty() && !args.skip_dlcs {
+                println!("\nThe following DLCs are available for this game:");
+                for dlc in &dlcs {
+                    let version = platform
+                        .as_deref()
+                        .and_then(|value| dlc.app_version(value))
+                        .unwrap_or("None");
+                    println!(" - {} (App name: {}, version: {})", dlc.app_title, dlc.app_name, version);
+                }
+                println!("\nYou can manually install these later by running this command with the DLC's app name.");
+
+                let mut install_dlcs = true;
+                if !yes && !args.with_dlcs {
+                    if !get_boolean_choice("Do you wish to automatically install DLCs?", true).unwrap_or(false) {
+                        install_dlcs = false;
+                    }
+                }
+
+                if install_dlcs {
+                    // cli.py:1119-1124: Python sets args.yes/args.app_name
+                    // for the recursive installs and restores them after.
+                    for dlc in &dlcs {
+                        self.install_game_impl(args, &dlc.app_name, true)?;
+                    }
+                } else {
+                    println!("");
+                }
+            }
+
+            // cli.py:1128-1133
+            if (game.supports_cloud_saves() || game.supports_mac_cloud_saves()) && !game.is_dlc() {
+                info!(
+                    "This game supports cloud saves, syncing is handled by the {:?} command. To download saves for this game run {:?}",
+                    "sync-saves",
+                    format!("legendary sync-saves {}", app_name)
+                );
+            }
+
+            // cli.py:1135-1137: show the tip again after installation.
+            if let Some(tip_text) = Self::format_game_tip(self.core.get_game_tip(&igame.app_name)?) {
+                println!("\nThis game may require additional setup, see: {}\n", tip_text);
+            }
+        }
+
+        // cli.py:1139-1153
+        let mut old_igame = self.core.get_installed_game(&game.app_name, false);
+        if let Some(ref mut old) = old_igame {
+            if repair_mode {
+                if let Some(ref path) = repair_file {
+                    if path.exists() {
+                        if old.needs_verification {
+                            old.needs_verification = false;
+                            self.core.install_game(old)?;
+                        }
+                        debug!("Removing repair file.");
+                        if let Err(err) = std::fs::remove_file(path) {
+                            warn!("Failed to remove repair file {:?}: {:?}", path, err);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref mut old) = old_igame {
+            if old.install_tags != igame.install_tags {
+                old.install_tags = igame.install_tags.clone();
+                info!("Deleting now untagged files.");
+                self.core.uninstall_tag(old)?;
+                self.core.install_game(old)?;
+            }
+        }
+
+        // cli.py:1155
+        info!(
+            "Finished installation process in {:.2} seconds.",
+            end_time.as_secs_f64()
+        );
+
+        drop(dlm);
+        let _ = status_handle.join();
         Ok(())
+    }
+
+    /// Port of cli.py:1157-1186 _handle_postinstall.
+    ///
+    /// Deviations:
+    /// - Python input() raises IndexError on empty input (choice.lower()[0]);
+    ///   empty input is treated as 'n' here.
+    /// - Missing name/path/args keys raise KeyError in Python; they default
+    ///   to empty strings here.
+    /// - Python spawns the prerequisite with shell=True (platform-dependent
+    ///   list handling); this port spawns the executable directly with the
+    ///   args string as a single argument and the working directory set to
+    ///   the prerequisite path parent (the intent of the Python call).
+    fn handle_postinstall(&mut self, postinstall: &Value, igame: &InstalledGame, skip_prereqs: bool) -> Result<()> {
+        let name = postinstall.get("name").and_then(Value::as_str).unwrap_or("");
+        let req_path = postinstall.get("path").and_then(Value::as_str).unwrap_or("");
+        let req_args = postinstall.get("args").and_then(Value::as_str).unwrap_or("");
+
+        println!("\nThis game lists the following prerequisites to be installed:");
+        println!("- {}: {}", name, format!("{} {}", req_path, req_args));
+        println!("");
+
+        if cfg!(windows) {
+            let choice = if skip_prereqs {
+                // cli.py:1163-1164: silent install, launch nothing.
+                'n'
+            } else {
+                print!("Do you wish to install the prerequisites? ([y]es, [n]o, [i]gnore): ");
+                let _ = io::stdout().flush();
+                let mut line = String::new();
+                let _ = io::stdin().read_line(&mut line);
+                let choice = line.to_lowercase().chars().next().unwrap_or('n');
+                println!("");
+                choice
+            };
+
+            if choice == 'i' {
+                info!("Marking prerequisites as installed...");
+                self.core.prereq_installed(&igame.app_name)?;
+            } else if choice == 'y' {
+                info!("Launching prerequisite executable..");
+                self.core.prereq_installed(&igame.app_name)?;
+                // cli.py:1176-1178: os.path.split on the prereq path.
+                let prereq = Path::new(req_path);
+                let req_dir = prereq.parent().filter(|dir| !dir.as_os_str().is_empty());
+                let req_exec = prereq.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                let work_dir = match req_dir {
+                    Some(dir) => Path::new(&igame.install_path).join(dir),
+                    None => PathBuf::from(&igame.install_path),
+                };
+                let fullpath = work_dir.join(req_exec);
+                if let Err(err) = std::process::Command::new(&fullpath)
+                    .arg(req_args)
+                    .current_dir(&work_dir)
+                    .status()
+                {
+                    error!("Failed to run prereq executable with: {:?}", err);
+                }
+            }
+        } else {
+            info!("Automatic installation not available on Linux.");
+        }
+
+        Ok(())
+    }
+
+    /// Render a game tip for display; Python truthiness (cli.py:1071, 1136)
+    /// maps null/empty-string/empty-object tips to None.
+    fn format_game_tip(tip: Option<Value>) -> Option<String> {
+        match tip {
+            Some(Value::Null) => None,
+            Some(Value::String(text)) if text.is_empty() => None,
+            Some(Value::Object(object)) if object.is_empty() => None,
+            Some(Value::String(text)) => Some(text),
+            Some(other) => Some(other.to_string()),
+            None => None,
+        }
+    }
+
+    /// Detect the invoked install subcommand (or alias). clap does not report
+    /// which alias matched, so the first non-flag argv element is compared
+    /// against the four install names (cli.py:2756; Python reads
+    /// args.subparser_name). Values of the value-taking global flags are
+    /// skipped. Residual edge cases: a subcommand name appearing as a bare
+    /// value of an unmodeled flag, or combined short flags with values,
+    /// could mislead the detection.
+    fn invoked_install_subcommand() -> Option<String> {
+        const INSTALL_COMMANDS: [&str; 4] = ["install", "download", "update", "repair"];
+        const VALUE_FLAGS: [&str; 4] = ["-c", "--config-file", "-A", "--api-timeout"];
+        let mut args = std::env::args().skip(1);
+        let mut skip_next = false;
+        while let Some(arg) = args.next() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&arg.as_str()) {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+            if INSTALL_COMMANDS.contains(&arg.as_str()) {
+                return Some(arg);
+            }
+            // The first positional argument is the subcommand; anything
+            // after it is the app name and cannot be the subcommand.
+            break;
+        }
+        None
     }
 
     /// TEMPORARY STUB - replaced by task-11 section 5 (uninstall).
