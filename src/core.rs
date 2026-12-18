@@ -9,12 +9,14 @@
 use crate::api::egs::{EPCAPI, Error as EgsError};
 use crate::api::lgd::LGDAPI;
 use crate::lfs::crossover::{mac_find_crossover_apps, mac_get_bottle_path, mac_get_crossover_version, mac_is_valid_bottle};
+use crate::lfs::eos::{eos_overlay_app, query_registry_entries};
 use crate::lfs::egl::EPCLFS;
 use crate::lfs::lgndry::LGDLFS;
-use crate::lfs::utils::{LockedJSONData, delete_filelist};
+use crate::lfs::utils::{delete_folder, get_dir_size, LockedJSONData, delete_filelist};
 use crate::lfs::wine_helpers::{case_insensitive_path_search, get_shell_folders, read_registry};
 use crate::models::chunk::Chunk;
 use crate::models::config::LGDConf;
+use crate::models::egl::EGLManifest;
 use crate::models::game::{Achievements, Game, GameAsset, InstalledGame, LaunchParameters, SaveGameFile, SaveGameStatus, Sidecar};
 use crate::models::manifest::{Manifest, ManifestComparison};
 use crate::models::json_manifest::JSONManifest;
@@ -754,44 +756,6 @@ fn config_getbool(config: &LGDConf, section: &str, option: &str, fallback: bool)
     }
 }
 
-// ===================================================================
-// TEMPORARY STUBS — replaced by task-10 section 5 (core-s5)
-// ===================================================================
-
-impl LegendaryCore {
-    /// TEMPORARY STUB for core.py:2159 `is_overlay_installed` (section 5).
-    /// Real body: `self.lgd.get_overlay_install_info().is_some()`.
-    fn is_overlay_installed(&self) -> bool {
-        false
-    }
-
-    /// TEMPORARY STUB for core.py:2142 `check_for_overlay_updates` (section 5).
-    /// Python returns None and may raise; callers wrap in try/except, ported
-    /// as Result. Real body sets overlay_update_available + refreshes cache.
-    fn check_for_overlay_updates(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// TEMPORARY STUB for core.py:2139 `egl_sync_enabled` (section 6).
-    /// Real body reads the lgd config egl_sync flag.
-    fn egl_sync_enabled(&self) -> bool {
-        false
-    }
-
-    /// TEMPORARY STUB for core.py:2088 `egl_sync` (section 6).
-    /// Python returns None; call sites ignore the result.
-    fn egl_sync(&mut self, _app_name: Option<&str>) {}
-
-    /// TEMPORARY STUB for core.py:2026 `egl_export` (section 6 ports it).
-    /// S5 install_game call site ignores the result; Python may return data.
-    fn egl_export(&mut self, _app_name: &str) {}
-
-    /// TEMPORARY STUB for core.py:2065 `egl_uninstall` (section 6 ports it).
-    /// NOTE: Python has a third param delete_root_directory=True that the S5
-    /// call site does not pass; S6 must adapt that call site when porting.
-    fn egl_uninstall(&mut self, _igame: &InstalledGame, _delete_files: bool) {}
-
-}
 
 // ===================================================================
 // Section 2 (task-10): core.py:331-735 — version/tip info, achievements,
@@ -1945,7 +1909,12 @@ impl LegendaryCore {
     pub fn get_installed_list(&mut self, include_dlc: bool) -> Vec<InstalledGame> {
         if self.egl_sync_enabled() {
             debug!("Running EGL sync...");
-            self.egl_sync(None);
+            // Deviation: Python propagates egl_sync exceptions out of
+            // get_installed_list; the Rust signature cannot, so errors are
+            // logged instead (section 6).
+            if let Err(e) = self.egl_sync(None) {
+                warn!("EGL sync failed: {:?}", e);
+            }
         }
         self._get_installed_list(include_dlc)
     }
@@ -1992,7 +1961,11 @@ impl LegendaryCore {
                 .map_or(false, |game| !game.egl_guid.is_empty())
             && igame.as_ref().map_or(false, |game| !game.is_dlc);
         if needs_sync {
-            self.egl_sync(Some(app_name));
+            // Deviation: see get_installed_list; egl_sync errors are logged
+            // because the Rust signature cannot propagate them (section 6).
+            if let Err(e) = self.egl_sync(Some(app_name)) {
+                warn!("EGL sync failed: {:?}", e);
+            }
             igame = self._get_installed_game(app_name);
         }
         igame
@@ -4897,16 +4870,15 @@ impl LegendaryCore {
     /// Installs a game by saving its metadata and optionally syncing with EGL.
     /// Returns the prereq info dict (empty if no prereqs or already installed).
     ///
-    /// Forward reference: egl_export is defined in section 6 (core.py:1885+).
-    /// The lead must add a stub for it.
+    /// egl_export is defined in the section 6 impl block at the file bottom;
+    /// its error is propagated, mirroring Python exception propagation.
     pub fn install_game(&mut self, installed_game: &mut InstalledGame) -> Result<Value> {
         if self.egl_sync_enabled() && !installed_game.is_dlc && installed_game.platform.starts_with("Win") {
             if installed_game.egl_guid.is_empty() {
                 installed_game.egl_guid = Uuid::new_v4().to_string().replace('-', "").to_uppercase();
             }
             let prereq = self._install_game(installed_game)?;
-            // Forward reference: egl_export is section 6
-            self.egl_export(&installed_game.app_name);
+            self.egl_export(&installed_game.app_name)?;
             return Ok(prereq);
         } else {
             return self._install_game(installed_game);
@@ -4935,8 +4907,9 @@ impl LegendaryCore {
     ///
     /// Uninstalls a game, optionally deleting files and the root directory.
     ///
-    /// Forward reference: egl_uninstall is defined in section 6 (core.py:1885+).
-    /// The lead must add a stub for it.
+    /// egl_uninstall is defined in the section 6 impl block at the file
+    /// bottom (2-arg, matching core.py:2065 — there is no
+    /// delete_root_directory parameter there).
     pub fn uninstall_game(
         &mut self,
         installed_game: &InstalledGame,
@@ -4944,7 +4917,8 @@ impl LegendaryCore {
         delete_root_directory: bool,
     ) -> Result<()> {
         if !installed_game.egl_guid.is_empty() {
-            // Forward reference: egl_uninstall is section 6
+            // Section 6: egl_uninstall (2-arg; core.py:2065 has no
+            // delete_root_directory parameter).
             self.egl_uninstall(installed_game, delete_files);
         }
 
@@ -5188,4 +5162,1116 @@ fn get_disk_free_space(path: &str) -> Result<i64> {
 fn get_disk_free_space(_path: &str) -> Result<i64> {
     // Fallback: assume 0 (will cause disk space check to fail)
     Ok(0)
+}
+
+// ===================================================================
+// Section 6 (task-10): core.py:1885-2317 — EGL import/export/sync, EOS
+// overlay install management, Crossover bottle flows, and exit().
+// Final section of core.rs: all six temporary stubs are replaced by the
+// real ports below and the stub block was removed.
+// ===================================================================
+
+impl LegendaryCore {
+    /// Port of Python prereq_installed (core.py:1885-1888).
+    ///
+    /// Marks the prereqs of an installed game as installed.
+    ///
+    /// Deviation: Python raises TypeError when prereq_info is None or not a
+    /// dict (item assignment); the port returns Err instead (crate convention).
+    pub fn prereq_installed(&mut self, app_name: &str) -> Result<()> {
+        let mut igame = self
+            .lgd
+            .get_installed_game(app_name)
+            .ok_or_else(|| anyhow!("Game {} is not installed", app_name))?;
+        match igame.prereq_info {
+            Some(ref mut value) => {
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("installed".to_string(), json!(true));
+                } else {
+                    bail!("prereq_info of {} is not an object", app_name);
+                }
+            }
+            None => bail!("prereq_info of {} is not set", app_name),
+        }
+        self.lgd.set_installed_game(app_name, &igame)?;
+        Ok(())
+    }
+
+    /// Port of Python import_game (core.py:1890-1958).
+    ///
+    /// Imports an externally installed game: loads (or downloads) its
+    /// manifest, saves it for the verification step of import, and builds
+    /// the InstalledGame metadata. Returns the manifest and the entry.
+    ///
+    /// Deviations:
+    /// - Python takes Game by value and mutates game.base_urls in place;
+    ///   the port takes &Game and clones for set_game_meta.
+    /// - A mancpn file without an AppName key raises KeyError in Python;
+    ///   the port treats it as a non-match.
+    /// - Python get_cdn_manifest(game) relies on defaults (platform
+    ///   Windows, disable_https false); the Rust client requires them.
+    pub fn import_game(
+        &mut self,
+        game: &Game,
+        app_path: &str,
+        egl_guid: &str,
+        platform: &str,
+    ) -> Result<(Manifest, InstalledGame)> {
+        let mut needs_verify = true;
+        let egstore = Path::new(app_path).join(".egstore");
+
+        // check if the game is from an EGL installation, load manifest if possible
+        let mut mf: Option<String> = None;
+        let mut manifest_data: Option<Vec<u8>> = None;
+        if !game.is_dlc() && egstore.exists() {
+            if egl_guid.is_empty() {
+                for entry in std::fs::read_dir(&egstore)? {
+                    let entry = entry?;
+                    let f = entry.file_name().to_string_lossy().to_string();
+                    if !f.ends_with(".mancpn") {
+                        continue;
+                    }
+
+                    debug!("Checking mancpn file {:?}...", f);
+                    let mancpn: Value = serde_json::from_slice(&std::fs::read(entry.path())?)?;
+                    if mancpn.get("AppName").and_then(Value::as_str) == Some(game.app_name.as_str()) {
+                        info!("Found EGL install metadata, verifying...");
+                        mf = Some(f.replace(".mancpn", ".manifest"));
+                        break;
+                    }
+                }
+            } else {
+                mf = Some(format!("{}.manifest", egl_guid));
+            }
+
+            if let Some(mf_name) = &mf {
+                let mf_path = egstore.join(mf_name);
+                if mf_path.exists() {
+                    manifest_data = Some(std::fs::read(&mf_path)?);
+                } else {
+                    warn!(".egstore folder exists but manifest file is missing, continuing as regular import...");
+                }
+            } else {
+                warn!(".egstore folder exists but manifest file is missing, continuing as regular import...");
+            }
+
+            // If there's no in-progress installation assume the game doesn't need to be verified
+            if mf.is_some() && !egstore.join("bps").exists() {
+                needs_verify = false;
+                let pending = egstore.join("Pending");
+                if pending.exists() {
+                    let has_pending = std::fs::read_dir(&pending)
+                        .map(|mut entries| entries.next().is_some())
+                        .unwrap_or(false);
+                    if has_pending {
+                        needs_verify = true;
+                    }
+                }
+
+                if !needs_verify {
+                    debug!("No in-progress installation found, assuming complete...");
+                }
+            }
+        }
+
+        let mut manifest_secrets: HashMap<String, String> = HashMap::new();
+        let (manifest_data, base_urls) = match manifest_data {
+            Some(data) => {
+                // base urls being empty isn't an issue, they'll be fetched when updating/repairing
+                (data, game.base_urls.clone())
+            }
+            None => {
+                info!("Downloading latest manifest for {:?}...", game.app_name);
+                let (data, urls, _, secrets) = self.get_cdn_manifest(game, "Windows", false)?;
+                if game.base_urls.is_empty() {
+                    let mut game_meta = game.clone();
+                    game_meta.base_urls = urls.clone();
+                    self.lgd.set_game_meta(&game.app_name, &game_meta)?;
+                }
+                manifest_secrets = secrets;
+                (data, urls)
+            }
+        };
+
+        // parse and save manifest to disk for verification step of import
+        let mut new_manifest = Self::load_manifest(&manifest_data)?;
+        new_manifest.decrypt(&manifest_secrets);
+        let build_version = new_manifest.meta.build_version.clone();
+        self.lgd
+            .save_manifest(&game.app_name, &mut new_manifest, &build_version, Some(platform))?;
+        let install_size: i64 = new_manifest
+            .file_manifest_list
+            .elements
+            .iter()
+            .map(|fm| fm.file_size as i64)
+            .sum();
+
+        let prereq = if !new_manifest.meta.prereq_ids.is_empty() {
+            let mut map = Map::new();
+            map.insert("ids".to_string(), json!(new_manifest.meta.prereq_ids));
+            map.insert("name".to_string(), json!(new_manifest.meta.prereq_name));
+            map.insert("path".to_string(), json!(new_manifest.meta.prereq_path));
+            map.insert("args".to_string(), json!(new_manifest.meta.prereq_args));
+            Some(Value::Object(map))
+        } else {
+            None
+        };
+
+        let offline = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|ca| ca.get("CanRunOffline"))
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("true");
+        let ot = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|ca| ca.get("OwnershipToken"))
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("false")
+            .to_lowercase();
+
+        let igame = InstalledGame {
+            app_name: game.app_name.clone(),
+            install_path: app_path.to_string(),
+            title: game.app_title.clone(),
+            version: build_version,
+            base_urls,
+            can_run_offline: offline == "true",
+            egl_guid: egl_guid.to_string(),
+            executable: new_manifest.meta.launch_exe.clone(),
+            install_size,
+            is_dlc: game.is_dlc(),
+            launch_parameters: new_manifest.meta.launch_command.clone(),
+            needs_verification: needs_verify,
+            platform: platform.to_string(),
+            prereq_info: prereq,
+            requires_ot: ot == "true",
+            // Python dataclass defaults (models/game.py:224-239).
+            install_tags: Vec::new(),
+            manifest_path: String::new(),
+            uninstaller: None,
+            save_path: None,
+            is_preloaded: false,
+        };
+
+        Ok((new_manifest, igame))
+    }
+
+    /// Port of Python egl_get_importable (core.py:1960-1964).
+    ///
+    /// EGL manifests that are not installed, are main games (not DLC),
+    /// and are owned (present in the asset database).
+    ///
+    /// Deviation: Python propagates exceptions from get_manifests; the
+    /// port returns Err (crate convention).
+    pub fn egl_get_importable(&mut self) -> Result<Vec<EGLManifest>> {
+        let mut result = Vec::new();
+        for g in self.egl.get_manifests()? {
+            if !self.is_installed(&g.app_name)
+                && g.main_game_appname == g.app_name
+                && self.asset_valid(&g.app_name)
+            {
+                result.push(g);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Port of Python egl_get_exportable (core.py:1966-1970).
+    ///
+    /// Installed Windows games without an EGL manifest (export candidates).
+    ///
+    /// Deviation: Python propagates exceptions from read_manifests; the
+    /// port returns Err. get_installed_list runs the EGL sync but cannot
+    /// fail in its Rust signature (see get_installed_list).
+    pub fn egl_get_exportable(&mut self) -> Result<Vec<InstalledGame>> {
+        if self.egl.manifests.is_empty() {
+            self.egl.read_manifests()?;
+        }
+        let mut result = Vec::new();
+        for g in self.get_installed_list(false) {
+            if !self.egl.manifests.contains_key(&g.app_name) && g.platform.starts_with("Win") {
+                result.push(g);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Port of Python egl_import (core.py:1972-2024).
+    ///
+    /// Imports a game already installed by the Epic Games Launcher: copies
+    /// its .egstore manifest into Legendary state and marks it installed.
+    ///
+    /// Deviations:
+    /// - Python raises ValueError when the game is not in the asset
+    ///   database; the port returns Err (crate convention).
+    /// - Python catches only ValueError from get_manifest; anyhow errors
+    ///   cannot be distinguished by type, so any error takes the
+    ///   ValueError path (fatal log, import skipped).
+    /// - Python raises AttributeError when programdata_path is unset;
+    ///   the port returns Err.
+    pub fn egl_import(&mut self, app_name: &str) -> Result<()> {
+        if !self.asset_valid(app_name) {
+            bail!("To-be-imported game {} not in game asset database!", app_name);
+        }
+        if !self.lgd.lock_installed() {
+            warn!("Could not acquire lock for EGL import");
+            return Ok(());
+        }
+
+        debug!("Importing {:?} from EGL", app_name);
+        // load egl json file
+        let egl_game = match self.egl.get_manifest(app_name) {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                error!("EGL Manifest for {} could not be loaded, not importing!", app_name);
+                return Ok(());
+            }
+        };
+        // convert egl json file
+        let mut lgd_igame = egl_game.to_lgd_igame();
+
+        // fix path on Linux if the game is installed to a Windows drive mapping
+        if !cfg!(windows) && !lgd_igame.install_path.starts_with('/') {
+            let drive_letter = lgd_igame
+                .install_path
+                .chars()
+                .take(2)
+                .collect::<String>()
+                .to_lowercase();
+            let programdata = self
+                .egl
+                .programdata_path
+                .as_ref()
+                .ok_or_else(|| anyhow!("EGS ProgramData path is not set"))?;
+            let programdata_str = programdata.to_string_lossy().into_owned();
+            // Python str.partition: the part before the first ProgramData,
+            // or the whole string when the separator is absent.
+            let drive_c_path: &str = match programdata_str.split_once("ProgramData") {
+                Some((head, _)) => head,
+                None => programdata_str.as_str(),
+            };
+            let wine_pfx = realpath(&Path::new(drive_c_path).join("..").to_string_lossy());
+            let mapped_path = realpath(
+                &Path::new(&wine_pfx)
+                    .join("dosdevices")
+                    .join(&drive_letter)
+                    .to_string_lossy(),
+            );
+
+            if mapped_path.contains("dosdevices") {
+                error!(
+                    "Unable to resolve path for mapped drive {:?} for WINE prefix at {:?}",
+                    drive_letter, wine_pfx
+                );
+                return Ok(());
+            }
+
+            let game_path = lgd_igame
+                .install_path
+                .get(2..)
+                .unwrap_or("")
+                .replace('\\', "/");
+            let game_path = game_path.trim_start_matches('/');
+            let new_path = realpath(&Path::new(&mapped_path).join(game_path).to_string_lossy());
+            info!(
+                "Adjusted game install path from {:?} to {:?}",
+                lgd_igame.install_path, new_path
+            );
+            lgd_igame.install_path = new_path;
+        }
+
+        // check if manifest exists
+        let manifest_filename = Path::new(&lgd_igame.install_path)
+            .join(".egstore")
+            .join(format!("{}.manifest", lgd_igame.egl_guid));
+        if !manifest_filename.exists() {
+            warn!("Game Manifest {:?} not found, cannot import!", manifest_filename);
+            return Ok(());
+        }
+
+        // load manifest file and copy it over
+        let manifest_data = std::fs::read(&manifest_filename)?;
+        let mut new_manifest = Self::load_manifest(&manifest_data)?;
+        let build_version = new_manifest.meta.build_version.clone();
+        self.lgd.save_manifest(
+            &lgd_igame.app_name,
+            &mut new_manifest,
+            &build_version,
+            Some("Windows"),
+        )?;
+
+        // transfer install tag choices to config
+        if !lgd_igame.install_tags.is_empty() {
+            let tags = lgd_igame.install_tags.join(",");
+            self.lgd.config.set(app_name, "install_tags", Some(&tags));
+        }
+
+        // mark game as installed
+        let _ = self._install_game(&lgd_igame)?;
+        Ok(())
+    }
+
+    /// Port of Python egl_export (core.py:2026-2063).
+    ///
+    /// Exports an installed game to the Epic Games Launcher: writes the
+    /// manifest and a mancpn file into the game .egstore folder and saves
+    /// the EGL manifest.
+    ///
+    /// Deviations:
+    /// - Python raises AttributeError when the game meta or installed-game
+    ///   entry is missing; the port returns Err (crate convention).
+    /// - Python json.dump uses indent=4 and sort_keys=True; serde_json
+    ///   to_string_pretty uses a 2-space indent, but the default
+    ///   (BTreeMap) Map serializes keys in sorted order.
+    pub fn egl_export(&mut self, app_name: &str) -> Result<()> {
+        if !self.lgd.lock_installed() {
+            warn!("Could not acquire lock for EGL import");
+            return Ok(());
+        }
+
+        debug!("Exporting {:?} to EGL", app_name);
+        // load igame/game
+        let lgd_game = self
+            .get_game(app_name, false, None)?
+            .ok_or_else(|| anyhow!("Game unknown!"))?;
+        let mut lgd_igame = self
+            ._get_installed_game(app_name)
+            .ok_or_else(|| anyhow!("Game {} is not installed", app_name))?;
+        let (manifest_data, _) = self.get_installed_manifest(app_name)?;
+        let manifest_data = match manifest_data {
+            Some(data) => data,
+            None => {
+                error!("Game Manifest for {:?} not found, cannot export!", app_name);
+                return Ok(());
+            }
+        };
+
+        // create guid if it's not set already
+        if lgd_igame.egl_guid.is_empty() {
+            lgd_igame.egl_guid = Uuid::new_v4().to_string().replace('-', "").to_uppercase();
+            let _ = self._install_game(&lgd_igame)?;
+        }
+        // convert to egl manifest
+        let egl_game = EGLManifest::from_lgd_game(&lgd_game, &lgd_igame);
+
+        // make sure .egstore folder exists
+        let egstore_folder = Path::new(&lgd_igame.install_path).join(".egstore");
+        if !egstore_folder.exists() {
+            std::fs::create_dir_all(&egstore_folder)?;
+        }
+
+        // copy manifest and create mancpn file in .egstore folder
+        let manifest_path = egstore_folder.join(format!("{}.manifest", egl_game.installation_guid));
+        std::fs::write(&manifest_path, &manifest_data)
+            .map_err(|e| anyhow!("failed to write {}: {}", manifest_path.display(), e))?;
+
+        let mancpn = json!({
+            "FormatVersion": 0,
+            "AppName": app_name,
+            "CatalogItemId": lgd_game.catalog_item_id(),
+            "CatalogNamespace": lgd_game.namespace(),
+        });
+        let mancpn_path = egstore_folder.join(format!("{}.mancpn", egl_game.installation_guid));
+        let mancpn_text = serde_json::to_string_pretty(&mancpn)?;
+        std::fs::write(&mancpn_path, mancpn_text)
+            .map_err(|e| anyhow!("failed to write {}: {}", mancpn_path.display(), e))?;
+
+        // And finally, write the file for EGL
+        self.egl.set_manifest(&egl_game)?;
+        Ok(())
+    }
+
+    /// Port of Python egl_uninstall (core.py:2065-2075).
+    ///
+    /// Deletes the EGL manifest for a game and optionally its .egstore
+    /// folder.
+    ///
+    /// Deviations:
+    /// - The handoff mentioned a third Python parameter
+    ///   delete_root_directory=True, but core.py:2065 defines
+    ///   egl_uninstall(self, igame, delete_files=True) with only two
+    ///   parameters, so the S5 uninstall_game call site is unchanged.
+    /// - Python distinguishes ValueError and FileNotFoundError from
+    ///   delete_manifest with different warnings; anyhow errors cannot
+    ///   be distinguished by type, so every error logs one warning.
+    /// - Returns () because Python never raises here: delete_manifest
+    ///   errors are caught and delete_folder only returns a bool.
+    pub fn egl_uninstall(&mut self, igame: &InstalledGame, delete_files: bool) {
+        if let Err(e) = self.egl.delete_manifest(&igame.app_name) {
+            warn!("Deleting EGL manifest failed: {:?}", e);
+        }
+
+        if delete_files {
+            let egstore = Path::new(&igame.install_path).join(".egstore");
+            delete_folder(&egstore.to_string_lossy(), true);
+        }
+    }
+
+    /// Port of Python egl_restore_or_uninstall (core.py:2077-2086).
+    ///
+    /// Checks if the game binary is still present; if not, uninstalls,
+    /// otherwise re-exports the game to EGL.
+    pub fn egl_restore_or_uninstall(&mut self, igame: &mut InstalledGame) -> Result<()> {
+        // check if game binary is still present, if not; uninstall
+        let exe_path = Path::new(&igame.install_path).join(igame.executable.trim_start_matches('/'));
+        if !exe_path.exists() {
+            warn!("Synced game's files no longer exists, assuming it has been uninstalled.");
+            igame.egl_guid = String::new();
+            // Python defaults: delete_files=False, delete_root_directory=False.
+            self.uninstall_game(igame, false, false)
+        } else {
+            info!("Game files exist, assuming game is still installed, re-exporting to EGL...");
+            self.egl_export(&igame.app_name)
+        }
+    }
+
+    /// Port of Python egl_sync (core.py:2088-2136).
+    ///
+    /// Syncs game installs between Legendary and the Epic Games Launcher.
+    ///
+    /// Deviations:
+    /// - Python app_name='' default maps to None (full sync); a Some("")
+    ///   argument is also treated as a full sync, mirroring Python
+    ///   falsiness.
+    /// - Python propagates exceptions from egl_import,
+    ///   egl_restore_or_uninstall, and get_manifest; the port returns
+    ///   Err (crate convention).
+    pub fn egl_sync(&mut self, app_name: Option<&str>) -> Result<()> {
+        if !self.lgd.lock_installed() {
+            warn!("Could not acquire lock for EGL sync");
+            return Ok(());
+        }
+
+        // read egl json files
+        match app_name.filter(|name| !name.is_empty()) {
+            Some(app_name) => {
+                let lgd_igame = self
+                    ._get_installed_game(app_name)
+                    .ok_or_else(|| anyhow!("Game {} is not installed", app_name))?;
+                if self.egl.manifests.is_empty() {
+                    self.egl.read_manifests()?;
+                }
+
+                if !self.egl.manifests.contains_key(app_name) {
+                    info!(
+                        "Synced app {:?} is no longer in the EGL manifest list.",
+                        app_name
+                    );
+                    let mut igame = lgd_igame;
+                    return self.egl_restore_or_uninstall(&mut igame);
+                } else {
+                    let egl_igame = self.egl.get_manifest(app_name)?;
+                    if egl_igame.app_version_string.as_deref() != Some(lgd_igame.version.as_str())
+                        || egl_igame.install_tags != lgd_igame.install_tags
+                    {
+                        info!(
+                            "App {:?} has been updated from EGL, syncing...",
+                            egl_igame.app_name
+                        );
+                        return self.egl_import(&egl_igame.app_name);
+                    }
+                }
+            }
+            None => {
+                // check EGL -> Legendary sync
+                for egl_igame in self.egl.get_manifests()? {
+                    if egl_igame.main_game_appname != egl_igame.app_name {
+                        // skip DLC
+                        continue;
+                    }
+                    if !self.asset_valid(&egl_igame.app_name) {
+                        // skip non-owned games
+                        continue;
+                    }
+
+                    if !self._is_installed(&egl_igame.app_name) {
+                        self.egl_import(&egl_igame.app_name)?;
+                    } else {
+                        let lgd_igame = self
+                            ._get_installed_game(&egl_igame.app_name)
+                            .ok_or_else(|| anyhow!("Game {} is not installed", egl_igame.app_name))?;
+                        if egl_igame.app_version_string.as_deref()
+                            != Some(lgd_igame.version.as_str())
+                            || egl_igame.install_tags != lgd_igame.install_tags
+                        {
+                            info!(
+                                "App {:?} has been updated from EGL, syncing...",
+                                egl_igame.app_name
+                            );
+                            self.egl_import(&egl_igame.app_name)?;
+                        }
+                    }
+                }
+
+                // Check for games that have been uninstalled
+                for mut lgd_igame in self._get_installed_list(false) {
+                    if lgd_igame.egl_guid.is_empty() {
+                        // skip non-exported
+                        continue;
+                    }
+                    if self.egl.manifests.contains_key(&lgd_igame.app_name) {
+                        continue;
+                    }
+
+                    info!(
+                        "Synced app {:?} is no longer in the EGL manifest list.",
+                        lgd_igame.app_name
+                    );
+                    self.egl_restore_or_uninstall(&mut lgd_igame)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Port of Python egl_sync_enabled (core.py:2138-2140, property).
+    ///
+    /// Deviation: the Python property becomes a method (crate convention);
+    /// configparser getboolean is mirrored with the config_getbool helper
+    /// (unparseable values are false instead of raising).
+    pub fn egl_sync_enabled(&self) -> bool {
+        config_getbool(&self.lgd.config, "Legendary", "egl_sync", false)
+    }
+
+    /// Port of Python check_for_overlay_updates (core.py:2142-2157).
+    ///
+    /// Refreshes the cached overlay version when missing or older than 24
+    /// hours, then compares it with the installed overlay version.
+    ///
+    /// Deviations:
+    /// - Python raises AttributeError when no overlay install info exists
+    ///   (installed.version on None); the port returns Err.
+    /// - Python raises KeyError on missing data/last_update/buildVersion
+    ///   keys; the port treats missing data/last_update as missing/stale
+    ///   and returns Err for a missing buildVersion.
+    /// - Python relies on get_game_manifest defaults (platform Windows,
+    ///   label Live); the Rust client requires them explicitly.
+    pub fn check_for_overlay_updates(&mut self) -> Result<()> {
+        let now = chrono::Utc::now().timestamp() as f64;
+        let (mut version_info, needs_refresh) = {
+            let cached = self.lgd.get_cached_overlay_version();
+            let data = cached.get("data").cloned();
+            let last_update = cached
+                .get("last_update")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            // Python truthiness: None/null data counts as missing.
+            let missing = data.as_ref().map_or(true, |value| value.is_null());
+            let stale = (now - last_update) > 24.0 * 3600.0;
+            (data, missing || stale)
+        };
+
+        if needs_refresh {
+            // start anonymous session for update check if we're not logged in yet
+            if !self.logged_in {
+                self.egs.start_session(None, None, None, true)?;
+            }
+
+            let overlay = eos_overlay_app();
+            let namespace = overlay
+                .namespace()
+                .ok_or_else(|| anyhow!("EOSOverlayApp has no namespace"))?;
+            let catalog_item_id = overlay
+                .catalog_item_id()
+                .ok_or_else(|| anyhow!("EOSOverlayApp has no catalog item id"))?;
+            let manifest_response = self.egs.get_game_manifest(
+                &namespace,
+                &catalog_item_id,
+                &overlay.app_name,
+                "Windows",
+                "Live",
+            )?;
+            let vi = manifest_response
+                .get("elements")
+                .and_then(Value::as_array)
+                .and_then(|elements| elements.first())
+                .cloned()
+                .ok_or_else(|| anyhow!("Overlay manifest response has no elements"))?;
+            self.lgd.set_cached_overlay_version(vi.clone())?;
+            version_info = Some(vi);
+        }
+
+        let version_info =
+            version_info.ok_or_else(|| anyhow!("Overlay version info is missing"))?;
+        let installed_version = self
+            .lgd
+            .get_overlay_install_info()
+            .map(|igame| igame.version.clone())
+            .ok_or_else(|| anyhow!("Overlay install info is missing"))?;
+        let build_version = version_info
+            .get("buildVersion")
+            .ok_or_else(|| anyhow!("Overlay version info has no buildVersion"))?;
+        self.overlay_update_available = *build_version != json!(installed_version);
+        Ok(())
+    }
+
+    /// Port of Python is_overlay_installed (core.py:2159-2160).
+    ///
+    /// Deviation: the stub was &self, but LGDLFS::get_overlay_install_info
+    /// needs &mut self (it caches the parsed file), so the method takes
+    /// &mut self; the S1 _login call site is unaffected.
+    pub fn is_overlay_installed(&mut self) -> bool {
+        self.lgd.get_overlay_install_info().is_some()
+    }
+
+    /// Port of Python is_overlay_install (core.py:2162-2164, staticmethod).
+    pub fn is_overlay_install(path: &str) -> bool {
+        Path::new(path).join("EOSOVH-Win64-Shipping.dll").exists()
+    }
+
+    /// Port of Python search_overlay_installs (core.py:2166-2200).
+    ///
+    /// Finds EOS overlay installs: the recorded install path, the launcher
+    /// and EOSH default locations, and the registry overlay path.
+    ///
+    /// Deviations:
+    /// - Python raises TypeError when prefix is None on non-Windows; the
+    ///   port uses an empty prefix (relative paths, which will not match).
+    /// - The Rust query_registry_entries (task-7) returns overlay_path as
+    ///   a Vec<String> where Python has a scalar; the first entry is used.
+    /// - Python os.path.expandvars keeps %programfiles(x86)% literal when
+    ///   unset; the port keeps the literal as well.
+    pub fn search_overlay_installs(&mut self, prefix: Option<&str>) -> Vec<String> {
+        let mut locations: Vec<String> = Vec::new();
+        if let Some(install_info) = self.lgd.get_overlay_install_info() {
+            locations.push(install_info.install_path.clone());
+        }
+
+        let overlay = eos_overlay_app();
+        if cfg!(windows) {
+            // Launcher path
+            let program_files =
+                std::env::var("PROGRAMFILES(X86)").unwrap_or_else(|_| "%programfiles(x86)%".to_string());
+            locations.push(format!(
+                "{}\\Epic Games\\Launcher\\Portal\\Extras\\Overlay",
+                program_files
+            ));
+            // EOSH path
+            locations.push(format!(
+                "{}\\Epic Games\\Epic Online Services\\managedArtifacts\\{}",
+                program_files, overlay.app_name
+            ));
+        } else {
+            let prefix = prefix.unwrap_or("");
+            // Launcher path
+            locations.push(
+                Path::new(prefix)
+                    .join("drive_c")
+                    .join("Program Files (x86)")
+                    .join("Epic Games/Launcher/Portal/Extras/Overlay")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            // EOSH path
+            locations.push(
+                Path::new(prefix)
+                    .join("drive_c")
+                    .join("Program Files (x86)")
+                    .join(format!(
+                        "Epic Games/Epic Online Services/managedArtifacts/{}",
+                        overlay.app_name
+                    ))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+
+        // normalise all paths
+        let mut locations: Vec<String> = locations
+            .iter()
+            .map(|location| normalize_path(location))
+            .collect();
+
+        let paths = query_registry_entries(prefix);
+        if let Some(reg_path) = paths
+            .get("overlay_path")
+            .and_then(|paths| paths.first())
+            .filter(|path| !path.is_empty())
+        {
+            let normalized = normalize_path(reg_path);
+            if !locations.contains(&normalized) {
+                locations.push(reg_path.clone());
+            }
+        }
+
+        let mut found = Vec::new();
+        for location in &locations {
+            if Self::is_overlay_install(location) {
+                found.push(location.clone());
+            }
+        }
+
+        found
+    }
+
+    /// Port of Python prepare_overlay_install (core.py:2202-2236).
+    ///
+    /// Prepares an overlay install: downloads and analyses the overlay
+    /// manifest, checks disk space, and builds the InstalledGame metadata.
+    /// Returns the DLManager, the analysis result, and the igame.
+    ///
+    /// Deviations:
+    /// - Python raises ValueError when disk space is insufficient; the
+    ///   port returns Err (crate convention).
+    /// - Python get_cdn_manifest(EOSOverlayApp) relies on defaults
+    ///   (platform Windows, disable_https false); the Rust client
+    ///   requires them explicitly.
+    /// - Python min(0, install_size - current_size) always yields a
+    ///   non-positive value (an apparent bug); kept as-is, Python is spec.
+    pub fn prepare_overlay_install(
+        &mut self,
+        path: Option<&str>,
+    ) -> Result<(DLManager, AnalysisResult, InstalledGame)> {
+        // start anonymous session for update check if we're not logged in yet
+        if !self.logged_in {
+            self.egs.start_session(None, None, None, true)?;
+        }
+
+        let overlay = eos_overlay_app();
+        let (manifest_data, base_urls, _, manifest_secrets) =
+            self.get_cdn_manifest(&overlay, "Windows", false)?;
+        let manifest = Self::load_manifest(&manifest_data)?;
+
+        let existing_install = self
+            .lgd
+            .get_overlay_install_info()
+            .map(|igame| igame.install_path.clone());
+        let path = match existing_install {
+            Some(path) => path,
+            None => match path {
+                Some(path) => path.to_string(),
+                None => self
+                    .get_default_install_dir("Windows")
+                    .join(".overlay")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        };
+
+        let mut dlm = DLManager::new(
+            PathBuf::from(&path),
+            base_urls
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow!("No base URLs returned by API"))?,
+            manifest_secrets,
+            None, // cache_dir
+            None, // status_q
+            0,    // max_workers (auto)
+            1.0,  // update_interval (Python default)
+            10.0, // dl_timeout (Python default)
+            None, // resume_file
+            1024 * 1024 * 1024, // max_shared_memory (Python default 1 GiB)
+            None, // bind_ip
+            true, // case_insensitive (Python default)
+        );
+
+        let analysis_result =
+            dlm.run_analysis(&manifest, None, true, true, None, None, None, false)?;
+
+        let mut install_size = analysis_result.install_size;
+        if Path::new(&path).exists() {
+            let current_size = get_dir_size(&path) as i64;
+            install_size = std::cmp::min(0, install_size - current_size);
+        }
+
+        let mut parent_dir = PathBuf::from(&path);
+        while !parent_dir.exists() {
+            match parent_dir.parent() {
+                Some(parent) => parent_dir = parent.to_path_buf(),
+                // Python os.path.split on the root returns the root itself;
+                // std Path::parent returns None, and the root always exists.
+                None => break,
+            }
+        }
+
+        let free = get_disk_free_space(&parent_dir.to_string_lossy())?;
+        if free < install_size {
+            bail!(
+                "Not enough space to install overlay: {:.2} MiB < {:.2} MiB",
+                free as f64 / 1024.0 / 1024.0,
+                install_size as f64 / 1024.0 / 1024.0
+            );
+        }
+
+        let igame = InstalledGame {
+            app_name: overlay.app_name.clone(),
+            install_path: path,
+            title: overlay.app_title.clone(),
+            version: manifest.meta.build_version.clone(),
+            base_urls,
+            install_size: analysis_result.install_size,
+            // Python dataclass defaults (models/game.py:224-239).
+            can_run_offline: false,
+            egl_guid: String::new(),
+            executable: String::new(),
+            install_tags: Vec::new(),
+            is_dlc: false,
+            launch_parameters: String::new(),
+            manifest_path: String::new(),
+            needs_verification: false,
+            platform: "Windows".to_string(),
+            prereq_info: None,
+            uninstaller: None,
+            requires_ot: false,
+            save_path: None,
+            is_preloaded: false,
+        };
+
+        Ok((dlm, analysis_result, igame))
+    }
+
+    /// Port of Python finish_overlay_install (core.py:2238-2239).
+    pub fn finish_overlay_install(&mut self, igame: InstalledGame) -> Result<()> {
+        self.lgd.set_overlay_install_info(igame)?;
+        Ok(())
+    }
+
+    /// Port of Python remove_overlay_install (core.py:2241-2245).
+    ///
+    /// Deviation: Python raises AttributeError when no overlay install info
+    /// exists; the port returns Err.
+    pub fn remove_overlay_install(&mut self) -> Result<()> {
+        let install_path = self
+            .lgd
+            .get_overlay_install_info()
+            .map(|igame| igame.install_path.clone())
+            .ok_or_else(|| anyhow!("Overlay install info is missing"))?;
+        if Path::new(&install_path).exists() {
+            delete_folder(&install_path, true);
+        }
+        self.lgd.remove_overlay_install_info()?;
+        Ok(())
+    }
+
+    /// Port of Python get_available_bottles (core.py:2247-2250).
+    ///
+    /// Deviation: Python raises TypeError when the cached data is null
+    /// (None.get on cx_bottles); the port returns an empty list instead.
+    pub fn get_available_bottles(&mut self) -> Result<Vec<Value>> {
+        self.check_for_updates(true)?;
+        let cached = self.lgd.get_cached_version();
+        let bottles = cached
+            .get("data")
+            .and_then(|data| data.get("cx_bottles"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(bottles)
+    }
+
+    /// Port of Python prepare_bottle_download (core.py:2252-2278).
+    ///
+    /// Downloads and analyses a Crossover bottle manifest; returns the
+    /// DLManager, the analysis result, and the bottle path.
+    ///
+    /// Deviations:
+    /// - Python raise_for_status raises for 4xx/5xx; the port returns
+    ///   Err.
+    /// - Python raises FileExistsError/ValueError; the port returns Err.
+    pub fn prepare_bottle_download(
+        &mut self,
+        bottle_name: &str,
+        manifest_url: &str,
+        base_url: Option<&str>,
+    ) -> Result<(DLManager, AnalysisResult, String)> {
+        let (status, content) = self.egs.unauth_get(manifest_url)?;
+        if status >= 400 {
+            bail!("Failed to download bottle manifest: HTTP status {}", status);
+        }
+        let manifest = Self::load_manifest(&content)?;
+
+        let base_url = match base_url {
+            Some(url) if !url.is_empty() => url.to_string(),
+            _ => manifest_url
+                .rsplit_once('/')
+                .map(|(head, _)| head.to_string())
+                .unwrap_or_default(),
+        };
+
+        let path = mac_get_bottle_path(bottle_name);
+        if Path::new(&path).exists() {
+            bail!("Bottle {} already exists", bottle_name);
+        }
+
+        let mut dlm = DLManager::new(
+            PathBuf::from(&path),
+            base_url,
+            HashMap::new(),
+            None, // cache_dir
+            None, // status_q
+            0,    // max_workers (auto)
+            1.0,  // update_interval (Python default)
+            10.0, // dl_timeout (Python default)
+            None, // resume_file
+            1024 * 1024 * 1024, // max_shared_memory (Python default 1 GiB)
+            None, // bind_ip
+            true, // case_insensitive (Python default)
+        );
+
+        let analysis_result =
+            dlm.run_analysis(&manifest, None, true, true, None, None, None, false)?;
+
+        let install_size = analysis_result.install_size;
+
+        let mut parent_dir = PathBuf::from(&path);
+        while !parent_dir.exists() {
+            match parent_dir.parent() {
+                Some(parent) => parent_dir = parent.to_path_buf(),
+                None => break,
+            }
+        }
+
+        let free = get_disk_free_space(&parent_dir.to_string_lossy())?;
+        if free < install_size {
+            bail!(
+                "Not enough space to setup bottle: {:.2} MiB < {:.2} MiB",
+                free as f64 / 1024.0 / 1024.0,
+                install_size as f64 / 1024.0 / 1024.0
+            );
+        }
+
+        Ok((dlm, analysis_result, path))
+    }
+
+    /// Port of Python finish_bottle_setup (core.py:2280-2306).
+    ///
+    /// Creates the standard symlinks inside a newly downloaded Crossover
+    /// bottle.
+    ///
+    /// Deviations:
+    /// - Python makedirs errors propagate but symlink errors are logged;
+    ///   the port matches (create_dir_all propagates, symlink failure
+    ///   warns).
+    /// - os.symlink on Windows picks a directory symlink when the target
+    ///   is a directory (CPython behaviour); see the create_symlink
+    ///   helper.
+    pub fn finish_bottle_setup(&mut self, bottle_name: &str) -> Result<()> {
+        let path = mac_get_bottle_path(bottle_name);
+
+        info!("Creating bottle symlinks...");
+        let home = expanduser("~");
+        let symlinks: Vec<(String, String)> = vec![
+            ("dosdevices/c:".to_string(), "../drive_c".to_string()),
+            ("dosdevices/y:".to_string(), home.to_string_lossy().into_owned()),
+            ("dosdevices/z:".to_string(), "/".to_string()),
+            (
+                "drive_c/users/crossover/Desktop/My Mac Desktop".to_string(),
+                expanduser("~/Desktop").to_string_lossy().into_owned(),
+            ),
+            (
+                "drive_c/users/crossover/Downloads".to_string(),
+                expanduser("~/Downloads").to_string_lossy().into_owned(),
+            ),
+            (
+                "drive_c/users/crossover/My Documents".to_string(),
+                expanduser("~/Documents").to_string_lossy().into_owned(),
+            ),
+            (
+                "drive_c/users/crossover/My Music".to_string(),
+                expanduser("~/Music").to_string_lossy().into_owned(),
+            ),
+            (
+                "drive_c/users/crossover/My Pictures".to_string(),
+                expanduser("~/Pictures").to_string_lossy().into_owned(),
+            ),
+            (
+                "drive_c/users/crossover/My Videos".to_string(),
+                expanduser("~/Movies").to_string_lossy().into_owned(),
+            ),
+            (
+                "drive_c/users/crossover/Templates".to_string(),
+                Path::new(&path)
+                    .join("dosdevices/c:/users/crossover/My Documents")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ];
+
+        for (link, target) in &symlinks {
+            let link_path = Path::new(&path).join(link);
+            if let Some(parent) = link_path.parent() {
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+
+            if let Err(e) = create_symlink(target, &link_path) {
+                error!(
+                    "Failed to create symlink {} -> {}: {:?}",
+                    link_path.display(),
+                    target,
+                    e
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Port of Python remove_bottle (core.py:2308-2312, staticmethod).
+    pub fn remove_bottle(bottle_name: &str) {
+        let path = mac_get_bottle_path(bottle_name);
+        if Path::new(&path).exists() {
+            delete_folder(&path, true);
+        }
+    }
+
+    /// Port of Python exit (core.py:2314-2318).
+    ///
+    /// Do cleanup, config saving, and exit. Python save_config may raise;
+    /// the port returns Err (crate convention).
+    pub fn exit(&mut self) -> Result<()> {
+        self.lgd.save_config()?;
+        Ok(())
+    }
+}
+
+// ---- Section 6 private helpers (free functions, S1 convention) -------
+
+/// Port of Python os.path.realpath: resolve to an absolute path, following
+/// symlinks.
+///
+/// std::fs::canonicalize fails on non-existent paths but Python realpath
+/// never fails, so the input is returned unchanged on error; the Windows
+/// verbatim prefix that canonicalize adds is stripped (same convention as
+/// the cloud-saves section).
+fn realpath(path: &str) -> String {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => strip_verbatim_prefix(&canonical.to_string_lossy()),
+        Err(_) => path.to_string(),
+    }
+}
+
+/// Create a symlink, mirroring Python os.symlink.
+///
+/// On Windows, CPython picks a directory symlink when the target is a
+/// directory; the port matches (the downloader workers use symlink_file
+/// for file targets only).
+fn create_symlink(target: &str, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        if Path::new(target).is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks are not supported on this platform",
+        ))
+    }
 }
