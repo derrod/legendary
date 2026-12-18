@@ -34,14 +34,18 @@
 //!   handling dependency); Ctrl-C terminates the process.
 use anyhow::{anyhow, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use serde_json::Value;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::core::LegendaryCore;
 use crate::lfs::wine_helpers::{get_shell_folders, read_registry};
+use crate::models::game::{Game, InstalledGame, SaveGameFile, SaveGameStatus};
+use crate::models::json_manifest::JSONManifest;
+use crate::models::manifest::Manifest;
 use crate::utils::cli::get_boolean_choice;
 use crate::utils::env::is_windows_mac_or_pyi;
 use crate::version::{CODENAME, VERSION};
@@ -1306,41 +1310,869 @@ fn run() -> Result<()> {
 // methods are &mut self in this port.
 // ============================================================================
 
+/// Render one CSV/TSV line with Python csv QUOTE_MINIMAL quoting: a field
+/// is quoted when it contains the delimiter, a double quote, or a newline;
+/// embedded double quotes are doubled (cli.py csv.writer, excel/excel-tab
+/// dialects; line endings come from println!, matching the lineterminator
+/// override in cli.py).
+fn csv_quote(field: &str, delimiter: char) -> String {
+    if field.contains(delimiter) || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        let mut quoted = String::with_capacity(field.len() + 2);
+        quoted.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                quoted.push('"');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        quoted
+    } else {
+        field.to_string()
+    }
+}
+
+/// Join already-quoted fields with the CSV/TSV delimiter.
+fn csv_row(fields: &[&str], delimiter: char) -> String {
+    fields
+        .iter()
+        .map(|field| csv_quote(field, delimiter))
+        .collect::<Vec<String>>()
+        .join(&delimiter.to_string())
+}
+
+/// Mirror of the private LegendaryCore.load_manifest dispatch (Python
+/// core.py:1386-1390): JSON manifests (leading brace) go through
+/// JSONManifest::read_all, binary ones through Manifest::read_all. The core
+/// method is private, so the CLI repeats the dispatch.
+fn load_cli_manifest(data: &[u8]) -> Result<Manifest> {
+    if data.first() == Some(&b'{') {
+        JSONManifest::read_all(data)
+    } else {
+        Manifest::read_all(data)
+    }
+}
+
 impl LegendaryCLI {
-    /// TEMPORARY STUB - replaced by task-11 section 2 (list / list-games).
-    pub fn list_games(&mut self, _args: &ListArgs) -> Result<()> {
+    /// Port of list_games (cli.py:210-289).
+    ///
+    /// Deviations:
+    /// - The --json branch serializes Game with serde (the field set matches
+    ///   Python vars(game): app_name, app_title, asset_infos, base_urls,
+    ///   metadata, sidecar, achievements) plus a dlcs array. Python json.dumps
+    ///   (default=str) stringifies the nested GameAsset/Sidecar/Achievements
+    ///   dataclasses via repr; this port emits proper nested JSON instead
+    ///   (same accepted difference the print_json helper documents).
+    /// - app_version(platform) returns None when the platform has no asset;
+    ///   Python prints that as None in the plain output and as an empty CSV
+    ///   field, which the Option mapping below preserves.
+    pub fn list_games(&mut self, args: &ListArgs) -> Result<()> {
+        // cli.py:211-214
+        info!("Logging in...");
+        if !self.core.login(false)? {
+            error!("Login failed, cannot continue!");
+            std::process::exit(1);
+        }
+
+        // cli.py:216-219
+        if args.force_refresh {
+            info!("Refreshing game list, this may take a while...");
+        } else {
+            info!("Getting game list... (this may take a while)");
+        }
+
+        // cli.py:221-224
+        let (mut games, mut dlc_list) = self.core.get_game_and_dlc_list(
+            true,
+            args.platform.as_deref(),
+            args.force_refresh,
+            !args.include_ue,
+        )?;
+
+        // cli.py:225-231: games that cannot be installed through legendary
+        let na_dlcs: HashMap<String, Vec<Game>> = if args.include_noasset {
+            let (na_games, na_dlcs) = self.core.get_non_asset_library_items(false, !args.include_ue)?;
+            games.extend(na_games);
+            na_dlcs
+        } else {
+            HashMap::new()
+        };
+
+        // cli.py:233-238: sort games and dlc by name (stable, as Python sorted)
+        games.sort_by(|a, b| a.app_title.to_lowercase().cmp(&b.app_title.to_lowercase()));
+        for (citem_id, list) in dlc_list.iter_mut() {
+            if let Some(na) = na_dlcs.get(citem_id) {
+                list.extend(na.iter().cloned());
+            }
+            list.sort_by(|a, b| a.app_title.to_lowercase().cmp(&b.app_title.to_lowercase()));
+        }
+
+        // cli.py:240-247: csv/tsv output
+        let platform = args.platform.as_deref().unwrap_or("None");
+        if args.csv || args.tsv {
+            let delimiter = if args.tsv { '\t' } else { ',' };
+            println!("{}", csv_row(&["App name", "App title", "Version", "Is DLC"], delimiter));
+            for game in &games {
+                let version = game.app_version(platform).unwrap_or("");
+                println!(
+                    "{}",
+                    csv_row(&[game.app_name.as_str(), game.app_title.as_str(), version, "False"], delimiter)
+                );
+                if let Some(cid) = game.catalog_item_id() {
+                    if let Some(dlcs) = dlc_list.get(&cid) {
+                        for dlc in dlcs {
+                            let version = dlc.app_version(platform).unwrap_or("");
+                            println!(
+                                "{}",
+                                csv_row(&[dlc.app_name.as_str(), dlc.app_title.as_str(), version, "True"], delimiter)
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // cli.py:249-256: json output
+        if args.json {
+            let mut out: Vec<Value> = Vec::new();
+            for game in &games {
+                let mut game_value = serde_json::to_value(game).unwrap_or_default();
+                let mut dlcs: Vec<Value> = Vec::new();
+                if let Some(cid) = game.catalog_item_id() {
+                    if let Some(list) = dlc_list.get(&cid) {
+                        dlcs = list
+                            .iter()
+                            .map(|dlc| serde_json::to_value(dlc).unwrap_or_default())
+                            .collect();
+                    }
+                }
+                if let Some(map) = game_value.as_object_mut() {
+                    map.insert("dlcs".to_string(), Value::Array(dlcs));
+                }
+                out.push(game_value);
+            }
+            Self::print_json(&Value::Array(out), self.pretty_json);
+            return Ok(());
+        }
+
+        // cli.py:258-289: plain output
+        println!("\nAvailable games:");
+        for game in &games {
+            let version = game.app_version(platform);
+            println!(
+                " * {} (App name: {} | Version: {})",
+                game.app_title.trim(),
+                game.app_name,
+                version.unwrap_or("None")
+            );
+            // cli.py:262-272: games managed through a third-party store
+            if version.map_or(true, |v| v.is_empty()) {
+                if game.is_origin_game() {
+                    let command = format!("legendary launch --origin {}", game.app_name);
+                    println!(
+                        "  - This game has to be activated, installed, and launched via Origin, use {:?} to activate and/or run the game.",
+                        command
+                    );
+                } else if let Some(store) = game.third_party_store().filter(|s| !s.is_empty()) {
+                    println!(
+                        "  ! This game has to be installed through a third-party store ({}, not supported)",
+                        store
+                    );
+                } else {
+                    println!("  ! No version information (unknown cause)");
+                }
+            }
+            // cli.py:273-282: one-time activation titles (e.g. Uplay)
+            if let Some(link_type) = game.partner_link_type().filter(|t| !t.is_empty()) {
+                if link_type == "ubisoft" {
+                    println!(
+                        "  - This game can be activated directly on your Ubisoft account and does not require legendary to install/run. This game requires Ubisoft Connect to be installed. Use {:?} and follow the instructions.",
+                        "legendary activate --uplay"
+                    );
+                } else {
+                    println!(
+                        "  ! This app requires linking to a third-party account (name: {:?}, not supported)",
+                        link_type
+                    );
+                }
+            }
+            // cli.py:284-287: DLCs of this game
+            if let Some(cid) = game.catalog_item_id() {
+                if let Some(dlcs) = dlc_list.get(&cid) {
+                    for dlc in dlcs {
+                        let dlc_version = dlc.app_version(platform);
+                        println!(
+                            "  + {} (App name: {} | Version: {})",
+                            dlc.app_title,
+                            dlc.app_name,
+                            dlc_version.unwrap_or("None")
+                        );
+                        if dlc_version.map_or(true, |v| v.is_empty()) {
+                            println!(
+                                "   ! This DLC is either included in the base game, or not available for {}",
+                                platform
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        println!("\nTotal: {}", games.len());
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 2 (list-installed).
-    pub fn list_installed(&mut self, _args: &ListInstalledArgs) -> Result<()> {
+    /// Port of list_installed (cli.py:291-361).
+    ///
+    /// Deviations:
+    /// - Python catches only ValueError from get_asset; the port warns on any
+    ///   error (same pattern as the ported asset_available).
+    /// - The install-size backfill skips games whose manifest file is missing
+    ///   instead of crashing on load_manifest(None).
+    /// - CSV booleans print True/False like the Python csv writer.
+    pub fn list_installed(&mut self, args: &ListInstalledArgs) -> Result<()> {
+        // cli.py:292-299
+        if args.check_updates {
+            info!("Logging in to check for updates...");
+            if !self.core.login(false)? {
+                error!("Login failed! Not checking for updates.");
+            } else {
+                // Update assets for all platforms currently installed
+                for app_platform in self.core.get_installed_platforms() {
+                    self.core.get_assets(true, Some(app_platform.as_str()))?;
+                }
+            }
+        }
+
+        // cli.py:301-302
+        let mut games = self.core.get_installed_list(true);
+        games.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+
+        // cli.py:304-311
+        let mut versions: HashMap<String, String> = HashMap::new();
+        for game in &games {
+            match self.core.get_asset(&game.app_name, Some(game.platform.as_str()), false) {
+                Ok(asset) => {
+                    versions.insert(game.app_name.clone(), asset.build_version);
+                }
+                Err(_) => {
+                    warn!(
+                        "Metadata for {:?} is missing, the game may have been removed from your account or not be in legendary's database yet, try rerunning the command with {:?}.",
+                        game.app_name,
+                        "--check-updates"
+                    );
+                }
+            }
+        }
+
+        // cli.py:313-321: csv/tsv (only games with metadata are written)
+        if args.csv || args.tsv {
+            let delimiter = if args.tsv { '\t' } else { ',' };
+            println!(
+                "{}",
+                csv_row(
+                    &[
+                        "App name",
+                        "App title",
+                        "Installed version",
+                        "Available version",
+                        "Update available",
+                        "Install size",
+                        "Install path",
+                        "Platform",
+                    ],
+                    delimiter
+                )
+            );
+            for game in &games {
+                if let Some(available) = versions.get(&game.app_name) {
+                    let update_available = if *available != game.version { "True" } else { "False" };
+                    let size = game.install_size.to_string();
+                    println!(
+                        "{}",
+                        csv_row(
+                            &[
+                                game.app_name.as_str(),
+                                game.title.as_str(),
+                                game.version.as_str(),
+                                available.as_str(),
+                                update_available,
+                                size.as_str(),
+                                game.install_path.as_str(),
+                                game.platform.as_str(),
+                            ],
+                            delimiter
+                        )
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        // cli.py:323-324: json (all installed games, DLC included)
+        if args.json {
+            let out: Vec<Value> = games
+                .iter()
+                .map(|game| serde_json::to_value(game).unwrap_or_default())
+                .collect();
+            Self::print_json(&Value::Array(out), self.pretty_json);
+            return Ok(());
+        }
+
+        // cli.py:326-337: split DLCs off the list and group by main game
+        let mut installed_dlcs: HashMap<String, Vec<InstalledGame>> = HashMap::new();
+        let mut base_games: Vec<InstalledGame> = Vec::new();
+        for mut game in games {
+            if !game.is_dlc {
+                base_games.push(game);
+                continue;
+            }
+            let dlc = self.core.get_game(&game.app_name, false, None)?;
+            let main_app = dlc.as_ref().and_then(|game| {
+                game.metadata
+                    .get("mainGameItem")?
+                    .get("releaseInfo")?
+                    .get(0)?
+                    .get("appId")?
+                    .as_str()
+            });
+            match main_app {
+                Some(main_app) => installed_dlcs
+                    .entry(main_app.to_string())
+                    .or_default()
+                    .push(game),
+                None => {
+                    warn!(
+                        "DLC {:?} is missing metadata for some reason. Running {:?} may fix this.",
+                        game.app_name,
+                        "legendary list-games"
+                    );
+                }
+            }
+        }
+
+        // cli.py:339-359
+        println!("\nInstalled games:");
+        for game in base_games.iter_mut() {
+            // cli.py:341-345: backfill a missing install size
+            if game.install_size == 0 && self.core.lgd.lock_installed() {
+                debug!("Updating missing size for {}", game.app_name);
+                if let Some(data) = self.core.get_installed_manifest(&game.app_name)?.0 {
+                    let manifest = load_cli_manifest(&data)?;
+                    let total: u64 = manifest
+                        .file_manifest_list
+                        .elements
+                        .iter()
+                        .map(|fm| fm.file_size)
+                        .sum();
+                    game.install_size = total as i64;
+                    self.core.install_game(game)?;
+                }
+            }
+
+            println!(
+                " * {} (App name: {} | Version: {} | Platform: {} | {:.2} GiB)",
+                game.title,
+                game.app_name,
+                game.version,
+                game.platform,
+                game.install_size as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            if args.include_dir {
+                println!("  + Location: {}", game.install_path);
+            }
+            if !Path::new(&game.install_path).exists() {
+                println!(
+                    "  ! Game does no longer appear to be installed (directory {:?} missing)!",
+                    game.install_path
+                );
+            } else if let Some(available) = versions.get(&game.app_name) {
+                if *available != game.version {
+                    println!(
+                        "  -> Update available! Installed: {}, Latest: {}",
+                        game.version,
+                        available
+                    );
+                }
+            }
+            if let Some(dlcs) = installed_dlcs.get(&game.app_name) {
+                for dlc in dlcs {
+                    println!(
+                        "  + {} (App name: {} | Version: {}) | {:.2} GiB)",
+                        dlc.title,
+                        dlc.app_name,
+                        dlc.version,
+                        dlc.install_size as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                    if let Some(available) = versions.get(&dlc.app_name) {
+                        if *available != dlc.version {
+                            println!(
+                                "   -> Update available! Installed: {}, Latest: {}",
+                                dlc.version,
+                                available
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        println!("\nTotal: {}", base_games.len());
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 2 (list-files).
-    pub fn list_files(&mut self, _args: &ListFilesArgs) -> Result<()> {
+    /// Port of list_files (cli.py:363-430).
+    ///
+    /// Deviations:
+    /// - A missing installed manifest file logs an error and exits instead of
+    ///   crashing in load_manifest(None).
+    /// - --platform stays None only when no config default exists; the port
+    ///   then requests the None platform like Python's f-string URL would.
+    pub fn list_files(&mut self, args: &ListFilesArgs) -> Result<()> {
+        // cli.py:364-365
+        let mut force_download = args.force_download;
+        if args.platform.is_some() {
+            force_download = true;
+        }
+
+        // cli.py:367-371
+        if args.override_manifest.is_none() && args.app_name.is_none() {
+            println!("You must provide either a manifest url/path or app name!");
+            return Ok(());
+        }
+        let app_name = match &args.app_name {
+            Some(name) => Some(self.resolve_aliases(name)),
+            None => None,
+        };
+        let app_name = app_name.as_deref().unwrap_or("");
+
+        // cli.py:372-389: fetch the manifest data
+        let mut manifest_secrets: HashMap<String, String> = HashMap::new();
+        let manifest_data: Option<Vec<u8>> = if let Some(uri) = args.override_manifest.as_deref() {
+            // cli.py:374-376
+            info!("Loading manifest from {:?}", uri);
+            let (data, _base_urls) = self.core.get_uri_manifest(uri)?;
+            Some(data)
+        } else if self.core.is_installed(app_name) && !force_download {
+            // cli.py:377-379
+            info!("Loading installed manifest for {:?}", app_name);
+            self.core.get_installed_manifest(app_name)?.0
+        } else {
+            // cli.py:380-389
+            info!("Logging in and downloading manifest for {:?}", app_name);
+            if !self.core.login(false)? {
+                error!("Login failed! Cannot continue with download process.");
+                std::process::exit(1);
+            }
+            let game = match self.core.get_game(app_name, true, None)? {
+                Some(game) => game,
+                None => {
+                    error!(
+                        "Could not fetch metadata for {:?} (check spelling/account ownership)",
+                        app_name
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let platform = args.platform.as_deref().unwrap_or("None");
+            let (data, _base_urls, _is_preloaded, secrets) =
+                self.core.get_cdn_manifest(&game, platform, false)?;
+            manifest_secrets = secrets;
+            Some(data)
+        };
+
+        // cli.py:391-393
+        let data = match manifest_data {
+            Some(data) => data,
+            None => {
+                error!("Installed manifest is missing for {:?}", app_name);
+                std::process::exit(1);
+            }
+        };
+        let mut manifest = load_cli_manifest(&data)?;
+        if !manifest.decrypt(&manifest_secrets) {
+            warn!("Manifest key wasn't found. File names will be obfuscated");
+        }
+
+        // cli.py:395-396
+        let mut files = manifest.file_manifest_list.elements;
+        files.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
+
+        // cli.py:398-401: an empty --install-tag keeps only tagless files
+        match &args.install_tag {
+            Some(tag) if !tag.is_empty() => {
+                files.retain(|fm| fm.install_tags.iter().any(|t| t == tag));
+            }
+            Some(_) => {
+                files.retain(|fm| fm.install_tags.is_empty());
+            }
+            None => {}
+        }
+
+        // cli.py:403-405: hashlist output
+        if args.hashlist {
+            for fm in &files {
+                println!("{} *{}", hex::encode(&fm.hash), fm.filename);
+            }
+            return Ok(());
+        }
+
+        // cli.py:406-409: csv/tsv output
+        if args.csv || args.tsv {
+            let delimiter = if args.tsv { '\t' } else { ',' };
+            println!("{}", csv_row(&["path", "hash", "size", "install_tags"], delimiter));
+            for fm in &files {
+                let hash_hex = hex::encode(&fm.hash);
+                let size = fm.file_size.to_string();
+                let tags = fm.install_tags.join("|");
+                println!(
+                    "{}",
+                    csv_row(
+                        &[fm.filename.as_str(), hash_hex.as_str(), size.as_str(), tags.as_str()],
+                        delimiter
+                    )
+                );
+            }
+            return Ok(());
+        }
+
+        // cli.py:410-421: json output
+        if args.json {
+            let out: Vec<Value> = files
+                .iter()
+                .map(|fm| {
+                    serde_json::json!({
+                        "filename": fm.filename,
+                        "sha_hash": hex::encode(&fm.hash),
+                        "install_tags": fm.install_tags,
+                        "file_size": fm.file_size,
+                        "flags": fm.flags,
+                    })
+                })
+                .collect();
+            Self::print_json(&Value::Array(out), self.pretty_json);
+            return Ok(());
+        }
+
+        // cli.py:422-430: plain output; the tag summary goes to the log so
+        // it is not included when piping the file list into a file.
+        let mut install_tags: BTreeSet<String> = BTreeSet::new();
+        for fm in &files {
+            println!("{}", fm.filename);
+            for tag in &fm.install_tags {
+                install_tags.insert(tag.clone());
+            }
+        }
+        if !install_tags.is_empty() {
+            info!(
+                "Install tags: {}",
+                install_tags.into_iter().collect::<Vec<String>>().join(", ")
+            );
+        }
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 2 (list-saves).
-    pub fn list_saves(&mut self, _args: &ListSavesArgs) -> Result<()> {
+    /// Port of list_saves (cli.py:432-453).
+    pub fn list_saves(&mut self, args: &ListSavesArgs) -> Result<()> {
+        // cli.py:433-435
+        if !self.core.login(false)? {
+            error!("Login failed! Cannot continue with download process.");
+            std::process::exit(1);
+        }
+        // cli.py:436-438: update game metadata
+        debug!("Refreshing games list...");
+        let _ = self.core.get_game_and_dlc_list(true, None, false, true)?;
+        // cli.py:439-441
+        info!("Getting list of saves...");
+        let app_name = self.resolve_aliases(&args.app_name);
+        let saves = self.core.get_save_games(&app_name)?;
+
+        // cli.py:442-453
+        println!("Save games:");
+        let mut last_app = String::new();
+        let mut sorted: Vec<&SaveGameFile> = saves.iter().collect();
+        sorted.sort_by(|a, b| {
+            format!("{}{}", a.app_name, a.manifest_name)
+                .cmp(&format!("{}{}", b.app_name, b.manifest_name))
+        });
+        for save in sorted {
+            if save.app_name != last_app {
+                let game_title = match self.core.get_game(&save.app_name, false, None)? {
+                    Some(game) => game.app_title,
+                    None => "Unknown".to_string(),
+                };
+
+                last_app = save.app_name.clone();
+                println!("- {} ({:?})", game_title, save.app_name);
+            }
+            println!(" + {}", save.manifest_name);
+        }
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 2 (download-saves).
-    pub fn download_saves(&mut self, _args: &DownloadSavesArgs) -> Result<()> {
+    /// Port of download_saves (cli.py:455-460): thin wrapper over the core
+    /// method; the empty manifest_name/save_dir arguments mean all manifests
+    /// into the default per-game subfolder, matching the Python defaults.
+    pub fn download_saves(&mut self, args: &DownloadSavesArgs) -> Result<()> {
+        // cli.py:456-458
+        if !self.core.login(false)? {
+            error!("Login failed! Cannot continue with download process.");
+            std::process::exit(1);
+        }
+        // cli.py:459
+        let install_dir = self.core.get_default_install_dir("Windows");
+        info!("Downloading saves to {:?}", install_dir);
+        // cli.py:460
+        let app_name = self.resolve_aliases(&args.app_name);
+        self.core.download_saves(&app_name, "", "", false)?;
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 2 (clean-saves).
-    pub fn clean_saves(&mut self, _args: &CleanSavesArgs) -> Result<()> {
+    /// Port of clean_saves (cli.py:462-467).
+    pub fn clean_saves(&mut self, args: &CleanSavesArgs) -> Result<()> {
+        // cli.py:463-465
+        if !self.core.login(false)? {
+            error!("Login failed! Cannot continue with download process.");
+            std::process::exit(1);
+        }
+        // cli.py:466-467
+        info!("Cleaning saves...");
+        let app_name = self.resolve_aliases(&args.app_name);
+        self.core.clean_saves(&app_name, args.delete_incomplete)?;
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 2 (sync-saves).
-    pub fn sync_saves(&mut self, _args: &SyncSavesArgs) -> Result<()> {
+    /// Port of sync_saves (cli.py:469-592).
+    ///
+    /// Deviations:
+    /// - igame.save_path is None only when the install-data lock could not be
+    ///   acquired; Python would crash in os.walk(None) there, the port passes
+    ///   an empty path (no local files found).
+    /// - A forced download without a remote save warns and skips instead of
+    ///   raising the Python KeyError from latest_save[app_name].
+    /// - create_dir_all stands in for os.makedirs (idempotent; the exists()
+    ///   guard above already mirrors Python).
+    pub fn sync_saves(&mut self, args: &SyncSavesArgs) -> Result<()> {
+        // cli.py:470-472
+        if !self.core.login(false)? {
+            error!("Login failed! Cannot continue with download process.");
+            std::process::exit(1);
+        }
+
+        // cli.py:474-481
+        let mut igames = self.core.get_installed_list(false);
+        let app_name: Option<String> = if args.app_name.is_empty() {
+            None
+        } else {
+            let resolved = self.resolve_aliases(&args.app_name);
+            match self.core.get_installed_game(&resolved, false) {
+                Some(igame) => {
+                    igames = vec![igame];
+                    Some(resolved)
+                }
+                None => {
+                    error!("Game not installed: {:?}", resolved);
+                    std::process::exit(1);
+                }
+            }
+        };
+
+        // cli.py:483-489: available saves, the newest per game wins
+        let saves = self.core.get_save_games(app_name.as_deref().unwrap_or(""))?;
+        let mut saves_sorted: Vec<&SaveGameFile> = saves.iter().collect();
+        saves_sorted.sort_by_key(|save| save.datetime);
+        let mut latest_save: HashMap<String, SaveGameFile> = HashMap::new();
+        for save in saves_sorted {
+            latest_save.insert(save.app_name.clone(), save.clone());
+        }
+        info!("Got {} remote save game(s)", latest_save.len());
+
+        // cli.py:491-592: evaluate the current save state for each game
+        for mut igame in igames {
+            let game = self.core.get_game(&igame.app_name, false, None)?;
+            let supports_cloud_saves = game.as_ref().map_or(
+                false,
+                |game| game.supports_cloud_saves() || game.supports_mac_cloud_saves(),
+            );
+            if !supports_cloud_saves {
+                // cli.py:495-497: should never happen unless support was removed
+                if latest_save.contains_key(&igame.app_name) {
+                    warn!(
+                        "{:?} has remote save(s) but does not support cloud saves?!",
+                        igame.app_name
+                    );
+                }
+                continue;
+            }
+
+            info!("Checking {:?} ({:?})", igame.title, igame.app_name);
+
+            // cli.py:501-508: override save path only in single-app mode
+            let save_path_override = args.save_path.as_deref().filter(|path| !path.is_empty());
+            if app_name.is_some() && save_path_override.is_some() {
+                if !self.core.lgd.lock_installed() {
+                    error!("Unable to lock install data, cannot modify save path.");
+                    break;
+                }
+                info!(
+                    "Overriding save path with {:?}...",
+                    save_path_override.unwrap_or("")
+                );
+                igame.save_path = args.save_path.clone();
+                let _ = self.core.lgd.set_installed_game(&igame.app_name, &igame);
+            }
+
+            // cli.py:510-541: compute/confirm the save path when unset
+            if igame.save_path.is_none() && self.core.lgd.lock_installed() {
+                if self.yes && !args.accept_path {
+                    info!("Save path for this title has not been set, skipping due to --yes");
+                    continue;
+                }
+
+                let computed = self.core.get_save_path(&igame.app_name, &igame.platform)?;
+                info!("Computed save path: {:?}", computed);
+
+                // cli.py:521-530
+                let mut yn = false;
+                if computed.contains('%') || computed.contains('{') {
+                    warn!("Path contains unprocessed variables, please enter the correct path manually.");
+                    // When accept_path is set we do not fall back to interactive mode.
+                    if args.accept_path {
+                        continue;
+                    }
+                } else if args.accept_path {
+                    yn = true;
+                } else {
+                    yn = get_boolean_choice("Is this correct?", true).unwrap_or(false);
+                }
+
+                let mut save_path = computed;
+                if !yn {
+                    // cli.py:533: input() strips only the trailing newline.
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line)?;
+                    let line = line.trim_end_matches(['\r', '\n']).to_string();
+                    if line.is_empty() {
+                        info!("Empty input, skipping...");
+                        continue;
+                    }
+                    save_path = line;
+                }
+
+                // cli.py:538-541
+                if !Path::new(&save_path).exists() {
+                    std::fs::create_dir_all(&save_path)?;
+                }
+                igame.save_path = Some(save_path);
+                let _ = self.core.lgd.set_installed_game(&igame.app_name, &igame);
+            }
+
+            // cli.py:543
+            let save_path = igame.save_path.as_deref().unwrap_or("");
+            let (res, (dt_l, dt_r)) =
+                self.core.check_savegame_state(save_path, latest_save.get(&igame.app_name))?;
+
+            // cli.py:545-547
+            if res == SaveGameStatus::NoSave {
+                info!("No cloud or local savegame found.");
+                continue;
+            }
+
+            // cli.py:549-551
+            if res == SaveGameStatus::SameAge && !(args.force_upload || args.force_download) {
+                info!(
+                    "Save game for {:?} is up to date, skipping...",
+                    igame.title
+                );
+                continue;
+            }
+
+            // cli.py:553-573: remote newer, or download forced
+            if (res == SaveGameStatus::RemoteNewer && !args.force_upload) || args.force_download {
+                if res == SaveGameStatus::RemoteNewer {
+                    info!("Cloud save for {:?} is newer:", igame.title);
+                    match &dt_r {
+                        Some(dt) => info!("- Cloud save date: {}", dt.format("%Y-%m-%d %H:%M:%S")),
+                        None => info!("- Cloud save date: N/A"),
+                    }
+                    match &dt_l {
+                        Some(dt) => info!("- Local save date: {}", dt.format("%Y-%m-%d %H:%M:%S")),
+                        None => info!("- Local save date: N/A"),
+                    }
+                }
+
+                if args.upload_only {
+                    info!("Save game downloading is disabled, skipping...");
+                    continue;
+                }
+
+                if !self.yes && !args.force_download {
+                    if !get_boolean_choice("Download cloud save?", true).unwrap_or(false) {
+                        info!("Not downloading...");
+                        continue;
+                    }
+                }
+
+                info!("Downloading remote savegame...");
+                // Python indexes latest_save here (KeyError when there is no
+                // remote save); the port warns and skips instead.
+                let manifest_name = match latest_save.get(&igame.app_name) {
+                    Some(save) => save.manifest_name.clone(),
+                    None => {
+                        warn!(
+                            "No remote save for {:?} to download; skipping",
+                            igame.app_name
+                        );
+                        continue;
+                    }
+                };
+                self.core.download_saves(
+                    &igame.app_name,
+                    &manifest_name,
+                    igame.save_path.as_deref().unwrap_or(""),
+                    true,
+                )?;
+            } else if res == SaveGameStatus::LocalNewer || args.force_upload {
+                // cli.py:574-592: local newer, or upload forced
+                if res == SaveGameStatus::LocalNewer {
+                    info!("Local save for {:?} is newer", igame.title);
+                    match &dt_r {
+                        Some(dt) => info!("- Cloud save date: {}", dt.format("%Y-%m-%d %H:%M:%S")),
+                        None => info!("- Cloud save date: N/A"),
+                    }
+                    match &dt_l {
+                        Some(dt) => info!("- Local save date: {}", dt.format("%Y-%m-%d %H:%M:%S")),
+                        None => info!("- Local save date: N/A"),
+                    }
+                }
+
+                if args.download_only {
+                    info!("Save game uploading is disabled, skipping...");
+                    continue;
+                }
+
+                if !self.yes && !args.force_upload {
+                    if !get_boolean_choice("Upload local save?", true).unwrap_or(false) {
+                        info!("Not uploading...");
+                        continue;
+                    }
+                }
+                info!("Uploading local savegame...");
+                self.core.upload_save(
+                    &igame.app_name,
+                    igame.save_path.as_deref().unwrap_or(""),
+                    dt_l.map(|dt| dt.timestamp()),
+                    args.disable_filters,
+                )?;
+            }
+        }
+
         Ok(())
     }
+}
+
+impl LegendaryCLI {
 
     /// TEMPORARY STUB - replaced by task-11 section 3 (launch).
     pub fn launch_game(&mut self, _args: &LaunchArgs) -> Result<()> {
