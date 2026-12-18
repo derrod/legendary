@@ -42,11 +42,12 @@ use std::io::{self, BufRead, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::core::LegendaryCore;
+use crate::lfs::crossover::mac_is_valid_bottle;
 use crate::lfs::wine_helpers::{get_shell_folders, read_registry};
 use crate::models::game::{Game, InstalledGame, SaveGameFile, SaveGameStatus};
 use crate::models::json_manifest::JSONManifest;
 use crate::models::manifest::Manifest;
-use crate::utils::cli::get_boolean_choice;
+use crate::utils::cli::{get_boolean_choice, strtobool};
 use crate::utils::env::is_windows_mac_or_pyi;
 use crate::version::{CODENAME, VERSION};
 
@@ -2174,8 +2175,580 @@ impl LegendaryCLI {
 
 impl LegendaryCLI {
 
-    /// TEMPORARY STUB - replaced by task-11 section 3 (launch).
-    pub fn launch_game(&mut self, _args: &LaunchArgs) -> Result<()> {
+    /// Port of the launch handler (cli.py:594-744).
+    ///
+    /// Deviations:
+    /// - The LGDRY_* environment defaults (cli.py:2909, 2926, 2929, 2932) are
+    ///   applied here via std::env because clap has no env feature (module
+    ///   docs). An invalid LGDRY_NO_WINE value exits 1; Python raises
+    ///   ValueError from strtobool while building the parser.
+    /// - cli.py:599-601 assigns reset/download/disable_version_check onto the
+    ///   argparse namespace (Namespace accepts arbitrary attributes) and
+    ///   passes it to crossover_setup; the port builds the equivalent
+    ///   CrossoverArgs with the intended false flags. crossover_setup is the
+    ///   section 8 stub until that section lands.
+    /// - Python exit(1) calls are kept as std::process::exit(1) so the
+    ///   process state matches.
+    /// - get_asset failures cover the ValueError of cli.py:643-645 (anyhow
+    ///   errors are not matchable); login and get_launch_parameters errors
+    ///   propagate to main (error + exit 1) where Python would raise.
+    /// - The addon metadata chain of cli.py:611 raises KeyError when the
+    ///   mainGameItem appId is missing; the port reports and exits 1.
+    /// - cli.py:744 spawns the game with subprocess.Popen without waiting and
+    ///   shell=True on Windows. Per the task instructions this port waits
+    ///   with std::process::Command::status and propagates a non-zero exit
+    ///   status, launching the executable directly (no cmd.exe wrapper).
+    /// - The merged environment is rebuilt from std::env::vars plus the
+    ///   parameter environment. Because std inherits the parent environment,
+    ///   the popped WINEPREFIX of the CrossOver case (cli.py:705) is
+    ///   mirrored with Command::env_remove.
+    /// - Environment override listings render with sorted keys (serde_json
+    ///   maps) instead of Python dict insertion order.
+    pub fn launch_game(&mut self, args: &LaunchArgs) -> Result<()> {
+        // cli.py:595: resolve aliases (including the update_aliases effect).
+        let mut app_name = self.resolve_aliases(&args.app_name);
+        let mut addon_app_name: Option<String> = None;
+
+        // cli.py:598-601: interactive CrossOver setup on macOS.
+        if args.crossover && cfg!(target_os = "macos") {
+            let cx_args = CrossoverArgs {
+                app_name: Some(args.app_name.clone()),
+                reset: false,
+                download: false,
+                disable_version_check: false,
+                crossover_app: args.crossover_app.clone(),
+                crossover_bottle: args.crossover_bottle.clone(),
+            };
+            self.crossover_setup(&cx_args)?;
+        }
+
+        // cli.py:2909, 2926, 2929, 2932: LGDRY_* environment defaults that
+        // Python argparse resolves when building the parser.
+        let wrapper = args
+            .wrapper
+            .clone()
+            .or_else(|| std::env::var("LGDRY_WRAPPER").ok())
+            .filter(|value| !value.is_empty());
+        let wine_bin = args
+            .wine_bin
+            .clone()
+            .or_else(|| std::env::var("LGDRY_WINE_BINARY").ok())
+            .filter(|value| !value.is_empty());
+        let wine_pfx = args
+            .wine_pfx
+            .clone()
+            .or_else(|| std::env::var("LGDRY_WINE_PREFIX").ok())
+            .filter(|value| !value.is_empty());
+        let no_wine = args.no_wine
+            || match std::env::var("LGDRY_NO_WINE") {
+                Ok(value) => match strtobool(&value) {
+                    Ok(parsed) => parsed != 0,
+                    Err(reason) => {
+                        error!("Invalid LGDRY_NO_WINE value: {:?}", reason);
+                        std::process::exit(1);
+                    }
+                },
+                Err(_) => false,
+            };
+
+        // cli.py:603-604: Origin/Ubisoft titles launch through the URI path.
+        if args.origin || args.ubisoft {
+            return self._launch_third_party(
+                args,
+                wrapper.as_deref(),
+                wine_bin.as_deref(),
+                wine_pfx.as_deref(),
+                no_wine,
+            );
+        }
+
+        // cli.py:606-612: a launchable addon launches its base game instead.
+        let mut igame = self.core.get_installed_game(&app_name, false);
+        if igame.as_ref().map_or(true, |game| game.executable.is_empty()) {
+            if let Some(game) = self.core.get_game(&app_name, false, None)? {
+                if game.is_launchable_addon() {
+                    // cli.py:611 raises KeyError when the chain is missing.
+                    let main_app = game
+                        .metadata
+                        .get("mainGameItem")
+                        .and_then(|item| item.get("releaseInfo"))
+                        .and_then(|release| release.get(0))
+                        .and_then(|info| info.get("appId"))
+                        .and_then(|app_id| app_id.as_str());
+                    match main_app {
+                        Some(main_app) => {
+                            addon_app_name = Some(app_name.clone());
+                            app_name = main_app.to_string();
+                            igame = self.core.get_installed_game(&app_name, false);
+                        }
+                        None => {
+                            error!(
+                                "Game {:?} is a launchable addon but its metadata has no mainGameItem appId",
+                                app_name
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        // cli.py:614-616
+        let igame = match igame {
+            Some(igame) => igame,
+            None => {
+                error!("Game {} is not currently installed!", app_name);
+                std::process::exit(1);
+            }
+        };
+
+        // cli.py:618-620
+        if igame.is_dlc && igame.executable.is_empty() {
+            error!(
+                "{} is DLC without an executable; please launch the base game instead!",
+                app_name
+            );
+            std::process::exit(1);
+        }
+
+        // cli.py:622-624 (logger.fatal maps to error!, module docs)
+        if !Path::new(&igame.install_path).exists() {
+            error!(
+                "Install directory {:?} appears to be deleted, cannot launch {}!",
+                igame.install_path, app_name
+            );
+            std::process::exit(1);
+        }
+
+        // cli.py:626-629: remove the config section and return. Python never
+        // writes the config in launch_game, so the change stays in memory;
+        // ConfigParser.remove_section has no read_only guard.
+        if args.reset_defaults {
+            info!("Removing configuration section for {:?}...", app_name);
+            let _ = self.core.lgd.config.ini.remove_section(&app_name);
+            return Ok(());
+        }
+
+        // cli.py:632: the offline flag ORs with the per-game config.
+        let offline = args.offline || self.core.is_offline_game(&app_name);
+
+        // cli.py:633-649: login and version check for online launches.
+        if !offline {
+            info!("Logging in...");
+            if !self.core.login(false)? {
+                error!("Login failed, cannot continue!");
+                std::process::exit(1);
+            }
+
+            if !args.skip_version_check && !self.core.is_noupdate_game(&app_name) {
+                info!("Checking for updates...");
+                // cli.py:642-645: ValueError means missing metadata; anyhow
+                // errors are not matchable, so every failure is treated the
+                // same way.
+                let latest = match self.core.get_asset(&app_name, Some(igame.platform.as_str()), true) {
+                    Ok(asset) => asset,
+                    Err(_) => {
+                        error!("Metadata for {:?} does not exist, cannot launch!", app_name);
+                        std::process::exit(1);
+                    }
+                };
+
+                if latest.build_version != igame.version {
+                    error!("Game is out of date, please update or launch with update check skipping!");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // cli.py:651-659
+        let params = self.core.get_launch_parameters(
+            &app_name,
+            offline,
+            args.user_name_override.as_deref(),
+            Some(args.extra.clone()),
+            wine_bin.as_deref(),
+            wine_pfx.as_deref(),
+            args.language.as_deref(),
+            wrapper.as_deref(),
+            no_wine,
+            args.executable_override.as_deref(),
+            args.crossover_app.as_deref(),
+            args.crossover_bottle.as_deref(),
+            addon_app_name.as_deref(),
+        )?;
+
+        // cli.py:661-685: store launch defaults in the per-app config.
+        // Python config[app_name] = dict() replaces the section contents
+        // (configparser __setitem__), mirrored by removing the section
+        // first; LGDConf.set recreates it per key. Nothing reaches disk:
+        // Python never calls config.write in launch_game.
+        if args.set_defaults {
+            let config = &mut self.core.lgd.config;
+            if !config.read_only {
+                config.ini.remove_section(&app_name);
+                config.modified = true;
+            }
+            if offline {
+                config.set(&app_name, "offline", Some("true"));
+            }
+            if args.skip_version_check {
+                config.set(&app_name, "skip_update_check", Some("true"));
+            }
+            if !args.extra.is_empty() {
+                let start_params = shlex_join(&args.extra);
+                config.set(&app_name, "start_params", Some(start_params.as_str()));
+            }
+            if let Some(wine_bin) = wine_bin.as_deref() {
+                config.set(&app_name, "wine_executable", Some(wine_bin));
+            }
+            if let Some(wine_pfx) = wine_pfx.as_deref() {
+                config.set(&app_name, "wine_prefix", Some(wine_pfx));
+            }
+            if no_wine {
+                config.set(&app_name, "no_wine", Some("true"));
+            }
+            if let Some(language) = args.language.as_deref().filter(|value| !value.is_empty()) {
+                config.set(&app_name, "language", Some(language));
+            }
+            if let Some(wrapper) = wrapper.as_deref() {
+                config.set(&app_name, "wrapper", Some(wrapper));
+            }
+            if cfg!(target_os = "macos") {
+                if let Some(cx_app) = args.crossover_app.as_deref().filter(|value| !value.is_empty()) {
+                    config.set(&app_name, "crossover_app", Some(cx_app));
+                }
+                if let Some(cx_bottle) = args.crossover_bottle.as_deref().filter(|value| !value.is_empty()) {
+                    config.set(&app_name, "crossover_bottle", Some(cx_bottle));
+                }
+            }
+        }
+
+        // cli.py:687-688: JSON output of the launch parameters.
+        if args.json {
+            match serde_json::to_value(&params) {
+                Ok(value) => Self::print_json(&value, self.pretty_json),
+                Err(err) => error!("Failed to serialize launch parameters: {:?}", err),
+            }
+            return Ok(());
+        }
+
+        // cli.py:690-701: assemble the full command line and environment.
+        let mut full_env: HashMap<String, String> = std::env::vars().collect();
+        if let Some(environment) = params.environment.as_object() {
+            for (key, value) in environment {
+                full_env.insert(
+                    key.clone(),
+                    value
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| value.to_string()),
+                );
+            }
+        }
+
+        let mut full_params: Vec<String> = json_list_to_strings(&params.launch_command);
+        if let Some(wrapper_exe) = full_env.get("LEGENDARY_WRAPPER_EXE") {
+            full_params.push(wrapper_exe.trim().to_string());
+        }
+        full_params.push(
+            Path::new(&params.game_directory)
+                .join(&params.game_executable)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        full_params.extend(json_list_to_strings(&params.game_parameters));
+        full_params.extend(json_list_to_strings(&params.user_parameters));
+        full_params.extend(json_list_to_strings(&params.egl_parameters));
+
+        // cli.py:703-716: CrossOver bottle validation when the launch command
+        // points into a CrossOver install; WINEPREFIX is unset for the child.
+        let mut crossover_wine = false;
+        if let Some(cx_bottle) = full_env.get("CX_BOTTLE").cloned() {
+            let uses_crossover = params.launch_command.iter().any(|part| {
+                part.as_str().map_or(false, |text| text.contains("SharedSupport/CrossOver"))
+            });
+            if uses_crossover {
+                full_env.remove("WINEPREFIX");
+                crossover_wine = true;
+                let bottle_name = cx_bottle.trim().to_string();
+                if !mac_is_valid_bottle(&bottle_name) {
+                    if bottle_name == "Legendary" {
+                        error!(
+                            "Attempted to use default CrossOver bottle (\"Legendary\"), but it does not exist, see https://legendary.gl/crossover-setup for setup instructions."
+                        );
+                    } else {
+                        error!(
+                            "Specified CrossOver bottle {} does not exist, cannot launch.",
+                            bottle_name
+                        );
+                    }
+                    std::process::exit(1);
+                } else {
+                    info!("Using CrossOver Bottle {:?}", bottle_name);
+                }
+            }
+        }
+
+        // cli.py:718-744: dry run prints the assembled command; otherwise the
+        // game is launched.
+        if args.dry_run {
+            info!("Not Launching {} (dry run)", app_name);
+            if !params.pre_launch_command.is_empty() {
+                info!("Pre-Launch Command: {}", params.pre_launch_command);
+            }
+            info!("Launch parameters: {}", shlex_join(&full_params));
+            info!("Working directory: {}", params.working_directory);
+            if let Some(overrides) = format_env_overrides(&params.environment) {
+                info!("Environment overrides: {}", overrides);
+            }
+        } else {
+            info!("Launching {}...", app_name);
+
+            // cli.py:729-737: pre-launch command.
+            if !params.pre_launch_command.is_empty() {
+                run_pre_launch_command(
+                    &params.pre_launch_command,
+                    params.pre_launch_wait,
+                    Some(&full_env),
+                    crossover_wine,
+                );
+            }
+
+            debug!("Launch parameters: {}", shlex_join(&full_params));
+            debug!("Working directory: {}", params.working_directory);
+            if let Some(overrides) = format_env_overrides(&params.environment) {
+                debug!("Environment overrides: {}", overrides);
+            }
+
+            // cli.py:744: wait-and-propagate deviation (see method docs).
+            let mut launch_cmd = std::process::Command::new(&full_params[0]);
+            launch_cmd
+                .args(&full_params[1..])
+                .current_dir(&params.working_directory)
+                .envs(&full_env);
+            if crossover_wine {
+                launch_cmd.env_remove("WINEPREFIX");
+            }
+            match launch_cmd.status() {
+                Ok(status) => match status.code() {
+                    Some(0) => {}
+                    Some(code) => {
+                        error!("Game exited with status {}", code);
+                        std::process::exit(code);
+                    }
+                    None => {
+                        error!("Game was terminated by a signal");
+                        std::process::exit(1);
+                    }
+                },
+                Err(err) => {
+                    error!("Failed to launch {}: {:?}", app_name, err);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Port of _launch_third_party (cli.py:746-843): launch an Origin or
+    /// Ubisoft title through its store URI. wrapper/wine_bin/wine_pfx/no_wine
+    /// carry the LGDRY-adjusted effective values resolved in launch_game
+    /// (Python reads them from the argparse namespace where the environment
+    /// defaults already applied).
+    ///
+    /// Deviations:
+    /// - cli.py:747 looks the game up by the raw args.app_name: launch_game
+    ///   resolves aliases into a local that is never written back, so
+    ///   third-party launches use the raw name (kept verbatim).
+    /// - Unknown games and non-Origin/Ubisoft titles: Python logs an error
+    ///   and returns (cli.py:748-755); the port returns Ok(()).
+    /// - get_origin_uri/get_ubisoft_uri and get_app_launch_command failures:
+    ///   Python propagates exceptions; the port returns anyhow errors that
+    ///   main prints before exiting 1.
+    /// - cli.py:758 uses the raw args.offline (no per-game config merge,
+    ///   unlike launch_game); kept verbatim.
+    /// - cli.py:796-797 calls get_app_environment without disable_wine even
+    ///   when no_wine is set (the Python default is False); kept verbatim.
+    /// - The wine launch of cli.py:842 follows the same wait-and-propagate
+    ///   deviation as launch_game; cwd comes from WINEPREFIX in the merged
+    ///   environment.
+    fn _launch_third_party(
+        &mut self,
+        args: &LaunchArgs,
+        wrapper: Option<&str>,
+        wine_bin: Option<&str>,
+        wine_pfx: Option<&str>,
+        no_wine: bool,
+    ) -> Result<()> {
+        // cli.py:747-751
+        let game = match self.core.get_game(&args.app_name, false, None)? {
+            Some(game) => game,
+            None => {
+                error!(
+                    "Unknown game {:?}, run {:?} to fetch data for Origin titles before using this command.",
+                    args.app_name,
+                    "legendary list-games --third-party"
+                );
+                return Ok(());
+            }
+        };
+
+        // cli.py:753-755
+        if !game.is_origin_game() && !game.is_ubisoft_game() {
+            error!("The specified game is not an Origin or Ubisoft title.");
+            return Ok(());
+        }
+
+        // cli.py:757-762: login is not required to launch, but linking is.
+        if !args.offline {
+            info!("Logging in...");
+            if !self.core.login(false)? {
+                error!("Login failed, cannot continue!");
+                std::process::exit(1);
+            }
+        }
+
+        // cli.py:764
+        let uri = if game.is_origin_game() {
+            self.core.get_origin_uri(&args.app_name, args.offline)?
+        } else {
+            self.core.get_ubisoft_uri(&args.app_name, args.offline)?
+        };
+
+        // cli.py:765-767
+        if args.json {
+            let value = serde_json::json!({ "uri": uri });
+            Self::print_json(&value, self.pretty_json);
+            return Ok(());
+        }
+
+        // cli.py:769-789: Windows opens the URI through the default browser.
+        if cfg!(target_os = "windows") {
+            let (cmd, wait_for_exit) = self.core.get_pre_launch_command(&args.app_name);
+
+            if args.dry_run {
+                if let Some(cmd) = cmd.as_deref() {
+                    info!("Pre-launch command: {}", cmd);
+                }
+                info!("URI: {}", uri);
+            } else {
+                if let Some(cmd) = cmd.as_deref() {
+                    run_pre_launch_command(cmd, wait_for_exit, None, false);
+                }
+                debug!("Opening URI: {}", uri);
+                // cli.py:788: webbrowser.open
+                let _ = open::that(&uri);
+            }
+            return Ok(());
+        }
+
+        // cli.py:791-798: on other platforms the wine command and the
+        // environment come from the wrapper/wine configuration.
+        let mut command = self.core.get_app_launch_command(
+            &args.app_name,
+            wrapper,
+            wine_bin,
+            args.crossover_app.as_deref(),
+            no_wine,
+        )?;
+        let env = self.core.get_app_environment(
+            &args.app_name,
+            wine_pfx,
+            args.crossover_bottle.as_deref(),
+            false,
+        );
+        let (cmd, wait_for_exit) = self.core.get_pre_launch_command(&args.app_name);
+
+        let mut full_env: HashMap<String, String> = std::env::vars().collect();
+        if let Some(environment) = env.as_object() {
+            for (key, value) in environment {
+                full_env.insert(
+                    key.clone(),
+                    value
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| value.to_string()),
+                );
+            }
+        }
+
+        // cli.py:803-816: the CrossOver bottle check shared with launch_game.
+        let mut crossover_wine = false;
+        if let Some(cx_bottle) = full_env.get("CX_BOTTLE").cloned() {
+            if command.iter().any(|part| part.contains("SharedSupport/CrossOver")) {
+                full_env.remove("WINEPREFIX");
+                crossover_wine = true;
+                let bottle_name = cx_bottle.trim().to_string();
+                if !mac_is_valid_bottle(&bottle_name) {
+                    if bottle_name == "Legendary" {
+                        error!(
+                            "Attempted to use default CrossOver bottle (\"Legendary\"), but it does not exist, see https://legendary.gl/crossover-setup for setup instructions."
+                        );
+                    } else {
+                        error!(
+                            "Specified CrossOver bottle {} does not exist, cannot launch.",
+                            bottle_name
+                        );
+                    }
+                    std::process::exit(1);
+                } else {
+                    info!("Using CrossOver Bottle {:?}", bottle_name);
+                }
+            }
+        }
+
+        // cli.py:818-821
+        if command.is_empty() {
+            error!(
+                "In order to launch correctly you must specify a prefix and wine binary or wrapper in the configuration file or command line. See the README for details."
+            );
+            return Ok(());
+        }
+
+        // cli.py:823-825: a URI cannot be launched without start.exe.
+        command.push("start".to_string());
+        command.push(uri);
+
+        // cli.py:826-842
+        if args.dry_run {
+            if let Some(cmd) = cmd.as_deref() {
+                info!("Pre-launch command: {}", cmd);
+            }
+            info!("Launch command: {}", shlex_join(&command));
+        } else {
+            if let Some(cmd) = cmd.as_deref() {
+                run_pre_launch_command(cmd, wait_for_exit, Some(&full_env), crossover_wine);
+            }
+            debug!("Opening URI with command: {}", shlex_join(&command));
+            let mut launch_cmd = std::process::Command::new(&command[0]);
+            launch_cmd.args(&command[1..]).envs(&full_env);
+            if crossover_wine {
+                launch_cmd.env_remove("WINEPREFIX");
+            }
+            // cli.py:842: cwd is WINEPREFIX from the merged environment.
+            if let Some(prefix) = full_env.get("WINEPREFIX") {
+                launch_cmd.current_dir(prefix);
+            }
+            match launch_cmd.status() {
+                Ok(status) => match status.code() {
+                    Some(0) => {}
+                    Some(code) => {
+                        error!("Third-party launcher exited with status {}", code);
+                        std::process::exit(code);
+                    }
+                    None => {
+                        error!("Third-party launcher was terminated by a signal");
+                        std::process::exit(1);
+                    }
+                },
+                Err(err) => {
+                    error!("Failed to launch {:?}: {:?}", args.app_name, err);
+                    std::process::exit(1);
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2252,5 +2825,128 @@ impl LegendaryCLI {
     /// TEMPORARY STUB - replaced by task-11 section 8 (achievements).
     pub fn achievements(&mut self, _args: &AchievementsArgs) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Port of Python shlex.quote (used by shlex.join at cli.py:670, 722, 829,
+/// 841): an argument is returned unchanged when it consists only of ASCII
+/// word characters plus @%+=:,./- (the re.ASCII \w set); otherwise it is
+/// wrapped in single quotes with embedded single quotes replaced by the
+/// four-character sequence double, single, double, single.
+fn shlex_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    let safe = arg.chars().all(|ch| {
+        ch.is_ascii_alphanumeric()
+            || matches!(ch, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
+    });
+    if safe {
+        arg.to_string()
+    } else {
+        let mut quoted = String::with_capacity(arg.len() + 2);
+        quoted.push('\'');
+        for ch in arg.chars() {
+            if ch == '\'' {
+                // Matches Python: an embedded quote becomes double, single,
+                // double, single (close the quoted segment, add a quoted
+                // single quote, reopen).
+                quoted.push_str("\"'\"'");
+            } else {
+                quoted.push(ch);
+            }
+        }
+        quoted.push('\'');
+        quoted
+    }
+}
+
+/// Port of Python shlex.join: quoted arguments joined with single spaces.
+fn shlex_join(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| shlex_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Convert a launch parameter list to owned strings. The lists hold plain
+/// strings in practice (core.rs builds them from strings); non-string
+/// values are stringified via Display as a graceful superset (Python
+/// subprocess would reject non-strings).
+fn json_list_to_strings(values: &[Value]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+/// Render the environment overrides the way cli.py:724-726 and 741-743 do:
+/// k=v pairs joined with comma-space, None when the environment is empty.
+/// Deviation: serde_json maps iterate in sorted key order; Python dicts keep
+/// insertion order.
+fn format_env_overrides(environment: &Value) -> Option<String> {
+    let object = environment.as_object().filter(|object| !object.is_empty())?;
+    let pairs: Vec<String> = object
+        .iter()
+        .map(|(key, value)| match value {
+            Value::String(text) => format!("{}={}", key, text),
+            other => format!("{}={}", key, other),
+        })
+        .collect();
+    Some(pairs.join(", "))
+}
+
+/// Port of the repeated Python pre-launch subprocess block (cli.py:730-737,
+/// 778-785, 832-839): debug-log the command, shlex-split it, spawn with or
+/// without the merged environment, wait when configured, and warn on any
+/// failure; Python wraps the whole block in try/except Exception.
+///
+/// Deviations:
+/// - std::process::Command inherits the parent environment, so a key popped
+///   from the merged map (WINEPREFIX in the CrossOver case, cli.py:705, 805)
+///   must be removed explicitly via env_remove (drop_wineprefix).
+/// - Python repr() of the exception becomes the Debug formatting of the
+///   shlex/IO error.
+fn run_pre_launch_command(
+    command: &str,
+    wait: bool,
+    env: Option<&HashMap<String, String>>,
+    drop_wineprefix: bool,
+) {
+    debug!("Running pre-launch command: {}", command);
+    let parts: Vec<String> = match shlex::split(command) {
+        Some(parts) => parts,
+        None => {
+            // Python shlex.split raises ValueError on unbalanced quotes.
+            warn!("Pre-launch command failed: shlex parse error (unbalanced quotes)");
+            return;
+        }
+    };
+    if parts.is_empty() {
+        // Python Popen raises IndexError on an empty command list.
+        warn!("Pre-launch command failed: empty command");
+        return;
+    }
+
+    let mut cmd = std::process::Command::new(&parts[0]);
+    cmd.args(&parts[1..]);
+    if let Some(env) = env {
+        cmd.envs(env);
+    }
+    if drop_wineprefix {
+        cmd.env_remove("WINEPREFIX");
+    }
+
+    let result = if wait {
+        debug!("Waiting for pre-launch command to finish...");
+        cmd.status().map(|_| ())
+    } else {
+        cmd.spawn().map(|_| ())
+    };
+    if let Err(err) = result {
+        warn!("Pre-launch command failed: {:?}", err);
     }
 }
