@@ -4070,18 +4070,1307 @@ impl LegendaryCLI {
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 6 (egl-sync).
-    pub fn egs_sync(&mut self, _args: &EglSyncArgs) -> Result<()> {
+    /// Port of the egs_sync handler (cli.py:1448-1599): the EGL <-> Legendary
+    /// sync setup/run flow (login-free; operates on the local EGL manifest
+    /// store and the installed-game database).
+    ///
+    /// Deviations:
+    /// - Python mutates the argparse namespace (args.import_only, args.one_shot,
+    ///   args.enable_sync); args is immutable here, so those flags are mirrored
+    ///   into local mutable variables before use.
+    /// - logger.fatal maps to error! and exit() to std::process::exit (module docs).
+    /// - get_boolean_choice io errors are treated as a no (unwrap_or), matching
+    ///   the crate convention; the Python default of True is passed explicitly.
+    /// - os.path helpers map to std::path/std::fs (expanduser/create_dir_all/
+    ///   read_dir); the empty-folder os.listdir check maps to read_dir().next().
+    /// - EPCLFS::programdata_path is Option<PathBuf> (Python str); the config
+    ///   value is stored via the lossy path string.
+    /// - core.egl_sync takes Option<&str>; the Python app_name='' default maps
+    ///   to None (full sync).
+    pub fn egs_sync(&mut self, args: &EglSyncArgs) -> Result<()> {
+        // cli.py:1449-1452
+        if !self.core.lgd.lock_installed() {
+            error!(
+                "Failed to acquire installed data lock, only one instance of Legendary may install/import/move applications at a time."
+            );
+            return Ok(());
+        }
+
+        // cli.py:1454-1467: unlink flow (clear EGL GUIDs, keep .egstore folders)
+        if args.unlink {
+            info!("Unlinking and resetting EGS and LGD sync...");
+            self.core.lgd.config.remove_option("Legendary", "egl_programdata");
+            self.core.lgd.config.remove_option("Legendary", "egl_sync");
+            for mut igame in self.core.get_installed_list(false) {
+                if igame.egl_guid.is_empty() {
+                    continue;
+                }
+                igame.egl_guid = String::new();
+                self.core.install_game(&mut igame)?;
+            }
+            info!(
+                "NOTE: All games are still available in Legendary and EGL, but future changes will not be synced. This may cause issues when trying to update/uninstall games."
+            );
+            return Ok(());
+        } else if args.disable_sync {
+            // cli.py:1468-1471
+            info!("Disabling EGS/LGD sync...");
+            self.core.lgd.config.remove_option("Legendary", "egl_sync");
+            return Ok(());
+        }
+
+        // cli.py:1473-1476: require game metadata
+        if self.core.lgd.assets().map_or(true, |assets| assets.is_empty()) {
+            error!(
+                "Legendary is missing game metadata, please login (if not already) and use the {:?} command to fetch necessary information to set-up syncing.",
+                "status"
+            );
+            return Ok(());
+        }
+
+        // cli.py:1478-1480: migrate implies import-only + one-shot
+        let mut import_only = args.import_only;
+        let mut one_shot = args.one_shot;
+        if args.migrate {
+            info!("Migration enabled, this will remove the games from EGL, but not uninstall them.");
+            import_only = true;
+            one_shot = true;
+        }
+
+        // cli.py:1482-1539: resolve the EGL ProgramData (manifests) path
+        if self.core.egl.programdata_path.is_none() {
+            if args.egl_manifest_path.is_none() && args.egl_wine_prefix.is_none() {
+                // cli.py:1484-1518: search the default Lutris install path,
+                // then prompt for a WINE prefix
+                let lutris_data_path = expanduser(
+                    "~/Games/epic-games-store/drive_c/ProgramData/Epic/EpicGamesLauncher/Data",
+                );
+                let mut egl_path: Option<PathBuf> = None;
+                if lutris_data_path.exists() {
+                    info!(
+                        "Found Lutris EGL install at {:?}",
+                        lutris_data_path.to_string_lossy()
+                    );
+                    if self.yes
+                        || get_boolean_choice("Do you want to use the Lutris install?", true)
+                            .unwrap_or(false)
+                    {
+                        let manifests = lutris_data_path.join("Manifests");
+                        if !manifests.exists() {
+                            println!("EGL Data path exists but Manifests directory is missing, creating...");
+                            std::fs::create_dir_all(&manifests)?;
+                        }
+                        egl_path = Some(manifests);
+                    }
+                }
+
+                let egl_path = match egl_path {
+                    Some(path) => path,
+                    None => {
+                        // cli.py:1497-1513: manual WINE prefix input
+                        println!("EGL path not found, please manually provide the path to the WINE prefix it is installed in");
+                        print!("Path [empty input to quit]: ");
+                        io::stdout().flush()?;
+                        let mut input = String::new();
+                        io::stdin().read_line(&mut input)?;
+                        let input = input.trim();
+                        if input.is_empty() {
+                            println!("Empty input, quitting...");
+                            std::process::exit(0);
+                        }
+                        let prefix = Path::new(input);
+                        if !prefix.exists() {
+                            println!("Path is invalid (does not exist)!");
+                            std::process::exit(1);
+                        }
+                        let egl_data_path =
+                            prefix.join("drive_c/ProgramData/Epic/EpicGamesLauncher/Data");
+                        let manifests = egl_data_path.join("Manifests");
+                        if !manifests.exists() {
+                            if !egl_data_path.exists() {
+                                println!("Invalid path (wrong directory, WINE prefix, or EGL not installed/launched)");
+                                std::process::exit(1);
+                            }
+                            println!("EGL Data path exists but Manifests directory is missing, creating...");
+                            std::fs::create_dir_all(&manifests)?;
+                        }
+                        manifests
+                    }
+                };
+
+                // cli.py:1515-1518
+                let mut dir_entries = std::fs::read_dir(&egl_path)?;
+                if dir_entries.next().is_none() {
+                    warn!("Folder is empty, this may be fine if nothing has been installed yet.");
+                }
+                let egl_path_str = egl_path.to_string_lossy().to_string();
+                self.core.egl.programdata_path = Some(egl_path);
+                self.core.lgd.config.set("Legendary", "egl_programdata", Some(&egl_path_str));
+            } else if let Some(wine_prefix) = args.egl_wine_prefix.as_deref() {
+                // cli.py:1519-1533
+                let egl_data_path =
+                    Path::new(wine_prefix).join("drive_c/ProgramData/Epic/EpicGamesLauncher/Data");
+                let manifests = egl_data_path.join("Manifests");
+                if !manifests.exists() {
+                    if !egl_data_path.exists() {
+                        println!("Invalid path (wrong directory, WINE prefix, or EGL not installed/launched)");
+                        std::process::exit(1);
+                    }
+                    println!("EGL Data path exists but Manifests directory is missing, creating...");
+                    std::fs::create_dir_all(&manifests)?;
+                }
+                let mut dir_entries = std::fs::read_dir(&manifests)?;
+                if dir_entries.next().is_none() {
+                    warn!("Folder is empty, this may be fine if nothing has been installed yet.");
+                }
+                let manifests_str = manifests.to_string_lossy().to_string();
+                self.core.egl.programdata_path = Some(manifests);
+                self.core.lgd.config.set("Legendary", "egl_programdata", Some(&manifests_str));
+            } else if let Some(manifest_path) = args.egl_manifest_path.as_deref() {
+                // cli.py:1534-1539
+                let path = Path::new(manifest_path);
+                if !path.exists() {
+                    error!("Path specified via --egl-manifest-path does not exist");
+                    std::process::exit(1);
+                }
+                self.core.egl.programdata_path = Some(path.to_path_buf());
+                self.core.lgd.config.set("Legendary", "egl_programdata", Some(manifest_path));
+            }
+        }
+
+        // cli.py:1541-1542
+        let programdata = self
+            .core
+            .egl
+            .programdata_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default();
+        debug!("Using EGL ProgramData path {:?}...", programdata);
+        info!("Reading EGL game manifests...");
+
+        // cli.py:1544-1560: import (EGL -> Legendary)
+        if !args.export_only {
+            println!("\nChecking for importable games...");
+            let importable = self.core.egl_get_importable()?;
+            if !importable.is_empty() {
+                println!("The following games are importable (EGL -> Legendary):");
+                for egl_game in &importable {
+                    println!(" * {} - {}", egl_game.app_name, egl_game.display_name);
+                }
+                println!(
+                    "\nNote: Only games that are also in Legendary's database are listed, if anything is missing run {:?} first to update it.",
+                    "list-games"
+                );
+                if self.yes
+                    || get_boolean_choice("Do you want to import the games from EGL?", true)
+                        .unwrap_or(false)
+                {
+                    for egl_game in &importable {
+                        info!("Importing {:?}...", egl_game.display_name);
+                        self.core.egl_import(&egl_game.app_name)?;
+                    }
+                }
+            } else {
+                println!("Nothing to import.");
+            }
+        }
+
+        // cli.py:1562-1575: export (Legendary -> EGL)
+        if !import_only {
+            println!("\nChecking for exportable games...");
+            let exportable = self.core.egl_get_exportable()?;
+            if !exportable.is_empty() {
+                println!("The following games are exportable (Legendary -> EGL)");
+                for lgd_game in &exportable {
+                    println!(" * {} - {}", lgd_game.app_name, lgd_game.title);
+                }
+                if self.yes
+                    || get_boolean_choice("Do you want to export the games to EGL?", true)
+                        .unwrap_or(false)
+                {
+                    for lgd_game in &exportable {
+                        info!("Exporting {:?}...", lgd_game.title);
+                        self.core.egl_export(&lgd_game.app_name)?;
+                    }
+                }
+            } else {
+                println!("Nothing to export.");
+            }
+        }
+
+        // cli.py:1577-1599: automatic sync / migration
+        println!("\nChecking automatic sync...");
+        if !self.core.egl_sync_enabled() && !one_shot && !args.migrate {
+            let mut enable_sync = args.enable_sync;
+            if !enable_sync {
+                enable_sync = self.yes
+                    || get_boolean_choice("Enable automatic synchronization?", true)
+                        .unwrap_or(false);
+                if !enable_sync {
+                    // if user chooses no, still run the sync once
+                    self.core.egl_sync(None)?;
+                }
+            }
+            let enable_str = if enable_sync { "True" } else { "False" };
+            self.core.lgd.config.set("Legendary", "egl_sync", Some(enable_str));
+        } else if args.migrate {
+            // cli.py:1584-1597: migration also disables sync
+            info!("Disabling automatic sync (if enabled) and removing EGL link to finish migration...");
+            self.core.lgd.config.remove_option("Legendary", "egl_programdata");
+            self.core.lgd.config.remove_option("Legendary", "egl_sync");
+            for mut igame in self.core.get_installed_list(false) {
+                if igame.egl_guid.is_empty() {
+                    continue;
+                }
+                self.core.egl_uninstall(&igame, true);
+                igame.egl_guid = String::new();
+                self.core.install_game(&mut igame)?;
+            }
+            info!("Migration complete. Your games will now be exclusively managed by Legendary.");
+        } else {
+            self.core.egl_sync(None)?;
+        }
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 6 (status).
-    pub fn status(&mut self, _args: &StatusArgs) -> Result<()> {
+    /// Port of the status handler (cli.py:1601-1644): login/update/overlay
+    /// status lines plus the JSON account summary.
+    ///
+    /// Deviations:
+    /// - Python mutates args.offline when the account is missing; args is
+    ///   immutable here, so offline is mirrored into a local mutable variable.
+    /// - login() Err (no saved credentials, the cli.py ValueError case) is
+    ///   ignored as in Python; Ok(false) logs and exits(1).
+    /// - The Platform (System) line cannot reproduce Python platform.platform()
+    ///   (this port has no platform crate dependency); std::env::consts OS-ARCH
+    ///   plus os.name via cfg!(windows) is used instead. Documented deviation.
+    /// - Python str(bool) renders True/False; the EGL Sync line matches that.
+    /// - The update block mirrors the main-dispatch notice (cli.py:3228-3247);
+    ///   get_update_info returns the cached release_info.
+    pub fn status(&mut self, args: &StatusArgs) -> Result<()> {
+        let mut offline = args.offline;
+
+        // cli.py:1602-1610
+        if !offline {
+            match self.core.login(false) {
+                Ok(true) => {}
+                Ok(false) => {
+                    error!("Log in failed!");
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    // cli.py:1607-1608: ValueError (no saved credentials) is ignored.
+                }
+            }
+            // if automatic checks are off force an update here
+            self.core.check_for_updates(true)?;
+        }
+
+        // cli.py:1612-1616
+        let user_name = match self.core.lgd.userdata() {
+            Some(userdata) if userdata.as_object().map_or(false, |obj| !obj.is_empty()) => {
+                userdata
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            _ => {
+                offline = true;
+                "<not logged in>".to_string()
+            }
+        };
+
+        // cli.py:1618-1619
+        let games_available = self.core.get_game_list(!offline, Some("Windows"))?.len();
+        let games_installed = self.core.get_installed_list(false).len();
+
+        // cli.py:1620-1627: JSON output
+        if args.json {
+            let config_dir = self.core.lgd.path.to_string_lossy().to_string();
+            let data = serde_json::json!({
+                "account": user_name,
+                "games_available": games_available,
+                "games_installed": games_installed,
+                "egl_sync_enabled": self.core.egl_sync_enabled(),
+                "config_directory": config_dir,
+            });
+            Self::print_json(&data, self.pretty_json);
+            return Ok(());
+        }
+
+        // cli.py:1629-1644: human-readable output
+        let egl_sync_enabled = if self.core.egl_sync_enabled() { "True" } else { "False" };
+        println!("Epic account: {user_name}");
+        println!("Games available: {games_available}");
+        println!("Games installed: {games_installed}");
+        println!("EGL Sync enabled: {egl_sync_enabled}");
+        println!("Config directory: {}", self.core.lgd.path.to_string_lossy());
+        // cli.py:1634: see the doc comment for the platform.platform() deviation.
+        let os_name = if cfg!(windows) { "nt" } else { "posix" };
+        println!(
+            "Platform (System): {}-{} ({os_name})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        println!("\nLegendary version: {VERSION} - {:?}", CODENAME);
+        println!(
+            "Update available: {}",
+            if self.core.update_available { "yes" } else { "no" }
+        );
+        if self.core.update_available {
+            if let Some(update_info) = self.core.get_update_info()? {
+                let version = update_info
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let name = update_info
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                println!("- New version: {version} - {name:?}");
+                let summary = update_info
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let gh_url = update_info
+                    .get("gh_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                println!("- Release summary:\n{summary}\n- Release URL: {gh_url}");
+                if update_info.get("critical").and_then(Value::as_bool).unwrap_or(false) {
+                    println!("! This update is recommended as it fixes major issues.");
+                }
+            }
+            // prevent update message on close
+            self.core.update_available = false;
+        }
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 6 (info).
-    pub fn info(&mut self, _args: &InfoArgs) -> Result<()> {
+    /// Port of the info handler (cli.py:1646-1980): the large user-visible
+    /// information formatter for one game/manifest. Builds the game,
+    /// installation, and manifest info-item lists, then prints them in
+    /// human-readable form or emits the JSON tree via Self::print_json.
+    ///
+    /// Deviations:
+    /// - Python mutates args.offline (missing assets) and the argparse
+    ///   namespace; args is immutable here, so offline is mirrored into a local
+    ///   mutable variable, and app_name/manifest_uri are Options.
+    /// - app_name is None when a manifest URI/path is given; the is_installed/
+    ///   get_game/get_installed_game calls take an empty-string stand-in, which
+    ///   mirrors Python's falsy lookups returning False/None (no game is named
+    ///   the empty string).
+    /// - login() Err (no saved credentials, the cli.py ValueError case) is
+    ///   ignored as in Python; Ok(false) logs and exits(1).
+    /// - main normalized args.platform to Some (cli.rs:1183); the handler
+    ///   unwraps with a Windows fallback for direct calls.
+    /// - The Manifest type check (Python hasattr(manifest, 'json_data')) maps to
+    ///   a leading-byte check on the raw manifest data (the same criterion the
+    ///   load dispatch uses), since both manifest kinds parse into one type.
+    /// - The game.metadata refresh (egs.get_game_info) is skipped when the game
+    ///   has no namespace/catalog item id (Python would send those as the
+    ///   string None to the API).
+    /// - Python direct dict subscripts (KeyError on missing keys) map to
+    ///   graceful .get() lookups with empty defaults; documented inline.
+    /// - logger.fatal/exit map to error!/std::process::exit; logger.warning to
+    ///   warn! (module docs).
+    pub fn info(&mut self, args: &InfoArgs) -> Result<()> {
+        // cli.py:1647-1652: resolve the app name or manifest URI/path
+        let name_or_path = args.app_name_or_manifest.as_str();
+        let mut app_name: Option<String> = None;
+        let mut manifest_uri: Option<String> = None;
+        if Path::new(name_or_path).exists() || name_or_path.starts_with("http") {
+            manifest_uri = Some(name_or_path.to_string());
+        } else {
+            app_name = Some(self.resolve_aliases(name_or_path));
+        }
+        let app_name_key: String = app_name.clone().unwrap_or_default();
+
+        // cli.py:1654-1660: login unless offline or a manifest URI is given
+        let mut offline = args.offline;
+        if !offline && manifest_uri.is_none() {
+            match self.core.login(false) {
+                Ok(true) => {}
+                Ok(false) => {
+                    error!("Log in failed!");
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    // cli.py:1659-1660: ValueError (no saved credentials) is ignored.
+                }
+            }
+        }
+
+        // cli.py:1662-1664: the info item collections
+        let mut game_infos: Vec<InfoItem> = Vec::new();
+        let mut manifest_infos: Vec<InfoItem> = Vec::new();
+        let mut install_infos: Vec<InfoItem> = Vec::new();
+
+        // main normalized the platform to Some (cli.rs:1183); Windows fallback.
+        let platform = args.platform.as_deref().unwrap_or("Windows");
+
+        // cli.py:1666-1671: warn when the installed platform differs
+        if self.core.is_installed(&app_name_key) {
+            if let Some(igame) = self.core.get_installed_game(&app_name_key, false) {
+                if igame.platform != platform {
+                    warn!(
+                        "Game is installed for platform {:?}, but requested metadata is for {:?}, this may lead to unexpected results.",
+                        igame.platform, platform
+                    );
+                }
+            }
+        }
+
+        // cli.py:1673: fetch the game metadata
+        let mut game = self.core.get_game(&app_name_key, !offline, Some(platform))?;
+
+        // cli.py:1674-1677: warn when the asset is unavailable
+        if let Some(g) = game.as_ref() {
+            if !self.core.asset_available(g, Some(platform)) {
+                warn!(
+                    "Asset information for {:?} is missing, this may be due to the game not being available on the selected platform or currently logged-in account.",
+                    g.app_name
+                );
+                offline = true;
+            }
+        }
+
+        // cli.py:1679-1702: load the manifest data, entitlements, preload flag
+        let mut manifest_data: Option<Vec<u8>> = None;
+        let mut entitlements: Vec<Value> = Vec::new();
+        let mut is_preloaded = false;
+        let mut manifest_secrets: HashMap<String, String> = HashMap::new();
+
+        if offline || manifest_uri.is_some() {
+            // cli.py:1684-1695: installed manifest or URI
+            if !app_name_key.is_empty() && self.core.is_installed(&app_name_key) {
+                let (data, _base_urls) = self.core.get_installed_manifest(&app_name_key)?;
+                manifest_data = data;
+            } else if manifest_uri.as_deref().is_some_and(|uri| uri.starts_with("http")) {
+                let uri = manifest_uri.as_deref().unwrap_or_default();
+                let (content, _base_urls) = self.core.get_uri_manifest(uri)?;
+                manifest_data = Some(content);
+            } else if manifest_uri.as_deref().is_some_and(|uri| Path::new(uri).exists()) {
+                let uri = manifest_uri.as_deref().unwrap_or_default();
+                manifest_data = Some(std::fs::read(uri)?);
+            } else {
+                info!("Game not installed and offline mode enabled, cannot load manifest.");
+            }
+        } else if game.is_some() {
+            // cli.py:1696-1702: online metadata refresh + CDN manifest
+            let g = game.as_mut().unwrap();
+            entitlements = self
+                .core
+                .lgd
+                .entitlements()
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default();
+            if let (Some(namespace), Some(catalog_item_id)) = (g.namespace(), g.catalog_item_id()) {
+                let egl_meta = self.core.egs.get_game_info(&namespace, &catalog_item_id, None)?;
+                g.metadata = egl_meta.unwrap_or(Value::Null);
+            }
+            if g.asset_infos.contains_key(platform) {
+                let (data, _base_urls, preloaded, secrets) =
+                    self.core.get_cdn_manifest(g, platform, false)?;
+                manifest_data = Some(data);
+                is_preloaded = preloaded;
+                manifest_secrets = secrets;
+            }
+        }
+
+        // cli.py:1703-1823: game (and, when installed, installation) information
+        if let Some(game) = game.as_ref() {
+            // cli.py:1705-1710
+            game_infos.push(InfoItem {
+                name: "App name",
+                json_name: "app_name",
+                value: InfoValue::Str(game.app_name.clone()),
+                json_value: Value::String(game.app_name.clone()),
+            });
+            game_infos.push(InfoItem {
+                name: "Title",
+                json_name: "title",
+                value: InfoValue::Str(game.app_title.clone()),
+                json_value: Value::String(game.app_title.clone()),
+            });
+            let latest_version = game.app_version(platform).map(|v| v.to_string());
+            let latest_json = latest_version
+                .as_ref()
+                .map(|v| Value::String(v.clone()))
+                .unwrap_or(Value::Null);
+            game_infos.push(InfoItem {
+                name: "Latest version",
+                json_name: "version",
+                value: latest_version.map(InfoValue::Str).unwrap_or(InfoValue::None),
+                json_value: latest_json,
+            });
+            let mut all_versions_map = serde_json::Map::new();
+            let mut all_versions_human: Vec<(String, String)> = Vec::new();
+            for (asset_platform, asset) in &game.asset_infos {
+                all_versions_map.insert(asset_platform.clone(), Value::String(asset.build_version.clone()));
+                all_versions_human.push((asset_platform.clone(), asset.build_version.clone()));
+            }
+            game_infos.push(InfoItem {
+                name: "All versions",
+                json_name: "platform_versions",
+                value: InfoValue::Dict(all_versions_human),
+                json_value: Value::Object(all_versions_map),
+            });
+
+            // cli.py:1711-1714: grant date from the matching entitlement
+            let game_namespace = game.namespace();
+            let entitlement = entitlements.iter().find(|ent| {
+                ent.get("namespace").and_then(Value::as_str) == game_namespace.as_deref()
+            });
+            let grant_date = entitlement
+                .and_then(|ent| ent.get("grantDate"))
+                .or_else(|| game.metadata.get("creationDate"))
+                .cloned();
+            let grant_value = grant_date
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(|s| InfoValue::Str(s.to_string()))
+                .unwrap_or(InfoValue::None);
+            game_infos.push(InfoItem {
+                name: "Grant date",
+                json_name: "grant_date",
+                value: grant_value,
+                json_value: grant_date.unwrap_or(Value::Null),
+            });
+
+            // cli.py:1715-1727: cloud save support
+            let cloud_saves = game.supports_cloud_saves() || game.supports_mac_cloud_saves();
+            game_infos.push(InfoItem {
+                name: "Cloud saves supported",
+                json_name: "cloud_saves_supported",
+                value: InfoValue::Bool(cloud_saves),
+                json_value: Value::Bool(cloud_saves),
+            });
+            let win_cloud_folder = if game.supports_cloud_saves() {
+                game.metadata
+                    .get("customAttributes")
+                    .and_then(|ca| ca.get("CloudSaveFolder"))
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
+            game_infos.push(InfoItem {
+                name: "Cloud save folder (Windows)",
+                json_name: "cloud_save_folder",
+                value: win_cloud_folder
+                    .clone()
+                    .map(InfoValue::Str)
+                    .unwrap_or(InfoValue::None),
+                json_value: win_cloud_folder.map(Value::String).unwrap_or(Value::Null),
+            });
+            let mac_cloud_folder = if game.supports_mac_cloud_saves() {
+                game.metadata
+                    .get("customAttributes")
+                    .and_then(|ca| ca.get("CloudSaveFolder_MAC"))
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
+            game_infos.push(InfoItem {
+                name: "Cloud save folder (Mac)",
+                json_name: "cloud_save_folder_mac",
+                value: mac_cloud_folder
+                    .clone()
+                    .map(InfoValue::Str)
+                    .unwrap_or(InfoValue::None),
+                json_value: mac_cloud_folder.map(Value::String).unwrap_or(Value::Null),
+            });
+
+            // cli.py:1729: is DLC
+            let is_dlc = game.is_dlc();
+            game_infos.push(InfoItem {
+                name: "Is DLC",
+                json_name: "is_dlc",
+                value: InfoValue::Bool(is_dlc),
+                json_value: Value::Bool(is_dlc),
+            });
+
+            // cli.py:1731-1733: external activation
+            let external_activation = game
+                .third_party_store()
+                .filter(|s| !s.is_empty())
+                .or_else(|| game.partner_link_type().filter(|s| !s.is_empty()));
+            let external_human = external_activation
+                .clone()
+                .unwrap_or_else(|| "No".to_string());
+            game_infos.push(InfoItem {
+                name: "Activates on external platform",
+                json_name: "external_activation",
+                value: InfoValue::Str(external_human),
+                json_value: external_activation.map(Value::String).unwrap_or(Value::Null),
+            });
+
+            // cli.py:1735-1754: custom launch options
+            let mut launch_options: Vec<(String, String)> = Vec::new();
+            let custom_attributes = game.metadata.get("customAttributes");
+            let mut option_index = 1;
+            loop {
+                let name_key = format!("extraLaunchOption_{:03}_Name", option_index);
+                let args_key = format!("extraLaunchOption_{:03}_Args", option_index);
+                if custom_attributes
+                    .and_then(|ca| ca.get(&name_key))
+                    .is_some()
+                {
+                    let opt_name = custom_attributes
+                        .and_then(|ca| ca.get(&name_key))
+                        .and_then(|v| v.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let opt_cmd = custom_attributes
+                        .and_then(|ca| ca.get(&args_key))
+                        .and_then(|v| v.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    launch_options.push((opt_name, opt_cmd));
+                    option_index += 1;
+                } else {
+                    break;
+                }
+            }
+            if !launch_options.is_empty() {
+                launch_options.sort();
+                let mut human_list: Vec<String> = Vec::new();
+                let mut json_list: Vec<Value> = Vec::new();
+                for (opt_name, opt_cmd) in &launch_options {
+                    human_list.push(format!("Name: {:?}, Parameters: {}", opt_name, opt_cmd));
+                    json_list.push(serde_json::json!({ "name": opt_name, "parameters": opt_cmd }));
+                }
+                game_infos.push(InfoItem {
+                    name: "Extra launch options",
+                    json_name: "launch_options",
+                    value: InfoValue::List(human_list),
+                    json_value: Value::Array(json_list),
+                });
+            } else {
+                game_infos.push(InfoItem {
+                    name: "Extra launch options",
+                    json_name: "launch_options",
+                    value: InfoValue::None,
+                    json_value: Value::Array(Vec::new()),
+                });
+            }
+
+            // cli.py:1756-1757: command line
+            let command_line = game.additional_command_line();
+            game_infos.push(InfoItem {
+                name: "Command Line",
+                json_name: "command_line",
+                value: command_line
+                    .clone()
+                    .map(InfoValue::Str)
+                    .unwrap_or(InfoValue::None),
+                json_value: command_line.map(Value::String).unwrap_or(Value::Null),
+            });
+
+            // cli.py:1759-1787: owned DLC based on entitlements
+            if !entitlements.is_empty() && !is_dlc {
+                let owned_entitlements: std::collections::HashSet<String> = entitlements
+                    .iter()
+                    .filter_map(|ent| ent.get("entitlementName").and_then(Value::as_str))
+                    .map(|s| s.to_string())
+                    .collect();
+                let assets = self.core.get_assets(false, Some(platform))?;
+                let owned_app_names: std::collections::HashSet<String> =
+                    assets.iter().map(|asset| asset.app_name.clone()).collect();
+                // (installable, dlc_app_name, title, dlc_id)
+                let mut owned_dlc: Vec<(Option<Value>, Option<String>, String, String)> =
+                    Vec::new();
+                if let Some(dlc_list) = game.metadata.get("dlcItemList").and_then(Value::as_array)
+                {
+                    for dlc in dlc_list {
+                        let installable = dlc.get("releaseInfo").filter(|v| !v.is_null()).cloned();
+                        let entitlement_name =
+                            dlc.get("entitlementName").and_then(Value::as_str).unwrap_or_default();
+                        let title = dlc
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let dlc_id = dlc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if owned_entitlements.contains(entitlement_name) {
+                            owned_dlc.push((installable, None, title, dlc_id));
+                        } else if let Some(release_info) = installable.as_ref() {
+                            if release_info.as_array().map_or(false, |arr| !arr.is_empty()) {
+                                let dlc_app_name = release_info
+                                    .get(0)
+                                    .and_then(|first| first.get("appId"))
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.to_string());
+                                if let Some(app_name) = dlc_app_name {
+                                    if owned_app_names.contains(&app_name) {
+                                        owned_dlc.push((installable, Some(app_name), title, dlc_id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !owned_dlc.is_empty() {
+                    let mut human_list: Vec<String> = Vec::new();
+                    let mut json_list: Vec<Value> = Vec::new();
+                    for (installable, dlc_app_name, title, dlc_id) in &owned_dlc {
+                        json_list.push(serde_json::json!({
+                            "app_name": dlc_app_name,
+                            "title": title,
+                            "installable": installable,
+                            "id": dlc_id,
+                        }));
+                        let installable_truthy = installable
+                            .as_ref()
+                            .and_then(|v| v.as_array())
+                            .map_or(false, |arr| !arr.is_empty());
+                        if installable_truthy {
+                            // Python f'App name: {dlc_app_name}, ...' renders a
+                            // missing app name as the literal None (str(None)).
+                            let dlc_app_name_display = dlc_app_name.as_deref().unwrap_or("None");
+                            human_list.push(format!(
+                                "App name: {}, Title: {:?}",
+                                dlc_app_name_display, title
+                            ));
+                        } else {
+                            human_list.push(format!("Title: {:?} (no installation required)", title));
+                        }
+                    }
+                    game_infos.push(InfoItem {
+                        name: "Owned DLC",
+                        json_name: "owned_dlc",
+                        value: InfoValue::List(human_list),
+                        json_value: Value::Array(json_list),
+                    });
+                } else {
+                    game_infos.push(InfoItem {
+                        name: "Owned DLC",
+                        json_name: "owned_dlc",
+                        value: InfoValue::None,
+                        json_value: Value::Array(Vec::new()),
+                    });
+                }
+            } else {
+                game_infos.push(InfoItem {
+                    name: "Owned DLC",
+                    json_name: "owned_dlc",
+                    value: InfoValue::None,
+                    json_value: Value::Array(Vec::new()),
+                });
+            }
+
+            // cli.py:1789-1823: installation information
+            if let Some(igame) = self.core.get_installed_game(&app_name_key, false) {
+                install_infos.push(InfoItem {
+                    name: "Platform",
+                    json_name: "platform",
+                    value: InfoValue::Str(igame.platform.clone()),
+                    json_value: Value::String(igame.platform.clone()),
+                });
+                install_infos.push(InfoItem {
+                    name: "Version",
+                    json_name: "version",
+                    value: InfoValue::Str(igame.version.clone()),
+                    json_value: Value::String(igame.version.clone()),
+                });
+                let disk_size_human =
+                    format!("{:.2} GiB", igame.install_size as f64 / 1024.0 / 1024.0 / 1024.0);
+                install_infos.push(InfoItem {
+                    name: "Install size",
+                    json_name: "disk_size",
+                    value: InfoValue::Str(disk_size_human),
+                    json_value: Value::from(igame.install_size),
+                });
+                install_infos.push(InfoItem {
+                    name: "Install path",
+                    json_name: "install_path",
+                    value: InfoValue::Str(igame.install_path.clone()),
+                    json_value: Value::String(igame.install_path.clone()),
+                });
+                install_infos.push(InfoItem {
+                    name: "Save data path",
+                    json_name: "save_path",
+                    value: igame
+                        .save_path
+                        .clone()
+                        .map(InfoValue::Str)
+                        .unwrap_or(InfoValue::None),
+                    json_value: igame.save_path.clone().map(Value::String).unwrap_or(Value::Null),
+                });
+                install_infos.push(InfoItem {
+                    name: "EGL sync GUID",
+                    json_name: "synced_egl_guid",
+                    value: InfoValue::Str(igame.egl_guid.clone()),
+                    json_value: Value::String(igame.egl_guid.clone()),
+                });
+                let tags = if igame.install_tags.is_empty() {
+                    "(None, all game data selected for install)".to_string()
+                } else {
+                    igame.install_tags.join(", ")
+                };
+                install_infos.push(InfoItem {
+                    name: "Install tags",
+                    json_name: "install_tags",
+                    value: InfoValue::Str(tags),
+                    json_value: Value::Array(
+                        igame.install_tags.iter().map(|t| Value::String(t.clone())).collect(),
+                    ),
+                });
+                install_infos.push(InfoItem {
+                    name: "Requires ownership verification token (DRM)",
+                    json_name: "requires_ovt",
+                    value: InfoValue::Bool(igame.requires_ot),
+                    json_value: Value::Bool(igame.requires_ot),
+                });
+
+                // cli.py:1811-1823: installed DLC
+                let mut installed_dlc_human: Vec<String> = Vec::new();
+                let mut installed_dlc_json: Vec<Value> = Vec::new();
+                if let Some(dlc_list) = game.metadata.get("dlcItemList").and_then(Value::as_array) {
+                    for dlc in dlc_list {
+                        let release_info = dlc.get("releaseInfo").and_then(Value::as_array);
+                        if release_info.map_or(true, |arr| arr.is_empty()) {
+                            continue;
+                        }
+                        let dlc_app_name = release_info
+                            .and_then(|arr| arr.get(0))
+                            .and_then(|first| first.get("appId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if let Some(dlc_igame) = self.core.get_installed_game(&dlc_app_name, false) {
+                            installed_dlc_json.push(serde_json::json!({
+                                "app_name": dlc_igame.app_name,
+                                "title": dlc_igame.title,
+                                "install_size": dlc_igame.install_size,
+                            }));
+                            installed_dlc_human.push(format!(
+                                "App name: {}, Title: {:?}, Size: {:.2} GiB",
+                                dlc_igame.app_name,
+                                dlc_igame.title,
+                                dlc_igame.install_size as f64 / 1024.0 / 1024.0 / 1024.0
+                            ));
+                        }
+                    }
+                }
+                install_infos.push(InfoItem {
+                    name: "Installed DLC",
+                    json_name: "installed_dlc",
+                    value: if installed_dlc_human.is_empty() {
+                        InfoValue::None
+                    } else {
+                        InfoValue::List(installed_dlc_human)
+                    },
+                    json_value: Value::Array(installed_dlc_json),
+                });
+            }
+        }
+
+        // cli.py:1825-1936: manifest information
+        if let Some(data) = manifest_data.as_ref() {
+            let mut manifest = load_cli_manifest(data)?;
+            manifest.decrypt(&manifest_secrets);
+
+            let manifest_size = data.len();
+            let manifest_size_human = format!("{:.1} KiB", manifest_size as f64 / 1024.0);
+            manifest_infos.push(InfoItem {
+                name: "Manifest size",
+                json_name: "size",
+                value: InfoValue::Str(manifest_size_human),
+                json_value: Value::from(manifest_size),
+            });
+            // Python hasattr(manifest, 'json_data'); the load dispatch keys off
+            // the leading byte, so mirror that here.
+            let manifest_type = if data.first() == Some(&b'{') { "JSON" } else { "Binary" };
+            manifest_infos.push(InfoItem {
+                name: "Manifest type",
+                json_name: "type",
+                value: InfoValue::Str(manifest_type.to_string()),
+                json_value: Value::String(manifest_type.to_lowercase()),
+            });
+            manifest_infos.push(InfoItem {
+                name: "Manifest version",
+                json_name: "version",
+                value: InfoValue::Str(manifest.version.to_string()),
+                json_value: Value::from(manifest.version),
+            });
+            manifest_infos.push(InfoItem {
+                name: "Manifest feature level",
+                json_name: "feature_level",
+                value: InfoValue::Str(manifest.meta.feature_level.to_string()),
+                json_value: Value::from(manifest.meta.feature_level),
+            });
+            let compressed = manifest.compressed();
+            manifest_infos.push(InfoItem {
+                name: "Manifest compressed",
+                json_name: "compressed",
+                value: InfoValue::Bool(compressed),
+                json_value: Value::Bool(compressed),
+            });
+            let encrypted = manifest.encrypted();
+            manifest_infos.push(InfoItem {
+                name: "Manifest encrypted",
+                json_name: "encrypted",
+                value: InfoValue::Bool(encrypted),
+                json_value: Value::Bool(encrypted),
+            });
+            manifest_infos.push(InfoItem {
+                name: "Manifest app name",
+                json_name: "app_name",
+                value: InfoValue::Str(manifest.meta.app_name.clone()),
+                json_value: Value::String(manifest.meta.app_name.clone()),
+            });
+            let launch_exe_human = if manifest.meta.launch_exe.is_empty() {
+                "N/A".to_string()
+            } else {
+                manifest.meta.launch_exe.clone()
+            };
+            manifest_infos.push(InfoItem {
+                name: "Launch EXE",
+                json_name: "launch_exe",
+                value: InfoValue::Str(launch_exe_human),
+                json_value: Value::String(manifest.meta.launch_exe.clone()),
+            });
+            let launch_command_human = if manifest.meta.launch_command.is_empty() {
+                "(None)".to_string()
+            } else {
+                manifest.meta.launch_command.clone()
+            };
+            manifest_infos.push(InfoItem {
+                name: "Launch Command",
+                json_name: "launch_command",
+                value: InfoValue::Str(launch_command_human),
+                json_value: Value::String(manifest.meta.launch_command.clone()),
+            });
+            manifest_infos.push(InfoItem {
+                name: "Build version",
+                json_name: "build_version",
+                value: InfoValue::Str(manifest.meta.build_version.clone()),
+                json_value: Value::String(manifest.meta.build_version.clone()),
+            });
+            let build_id = manifest.meta.build_id().to_string();
+            manifest_infos.push(InfoItem {
+                name: "Build ID",
+                json_name: "build_id",
+                value: InfoValue::Str(build_id.clone()),
+                json_value: Value::String(build_id),
+            });
+
+            // cli.py:1852-1865: prerequisites
+            if !manifest.meta.prereq_ids.is_empty() {
+                let prereq_args_human = if manifest.meta.prereq_args.is_empty() {
+                    "(None)".to_string()
+                } else {
+                    manifest.meta.prereq_args.clone()
+                };
+                let human_list = vec![
+                    format!("Prerequisite IDs: {}", manifest.meta.prereq_ids.join(", ")),
+                    format!("Prerequisite name: {}", manifest.meta.prereq_name),
+                    format!("Prerequisite path: {}", manifest.meta.prereq_path),
+                    format!("Prerequisite args: {}", prereq_args_human),
+                ];
+                manifest_infos.push(InfoItem {
+                    name: "Prerequisites",
+                    json_name: "prerequisites",
+                    value: InfoValue::List(human_list),
+                    json_value: serde_json::json!({
+                        "ids": manifest.meta.prereq_ids.clone(),
+                        "name": manifest.meta.prereq_name.clone(),
+                        "path": manifest.meta.prereq_path.clone(),
+                        "args": manifest.meta.prereq_args.clone(),
+                    }),
+                });
+            } else {
+                manifest_infos.push(InfoItem {
+                    name: "Prerequisites",
+                    json_name: "prerequisites",
+                    value: InfoValue::None,
+                    json_value: Value::Null,
+                });
+            }
+
+            // cli.py:1867-1876: uninstaller
+            if !manifest.meta.uninstall_action_path.is_empty() {
+                let uninstaller_args_human = if manifest.meta.uninstall_action_args.is_empty() {
+                    "(None)".to_string()
+                } else {
+                    manifest.meta.uninstall_action_args.clone()
+                };
+                let human_list = vec![
+                    format!("Uninstaller path: {}", manifest.meta.uninstall_action_path),
+                    format!("Uninstaller args: {}", uninstaller_args_human),
+                ];
+                manifest_infos.push(InfoItem {
+                    name: "Uninstaller",
+                    json_name: "uninstaller",
+                    value: InfoValue::List(human_list),
+                    json_value: serde_json::json!({
+                        "path": manifest.meta.uninstall_action_path.clone(),
+                        "args": manifest.meta.uninstall_action_args.clone(),
+                    }),
+                });
+            } else {
+                manifest_infos.push(InfoItem {
+                    name: "Uninstaller",
+                    json_name: "uninstaller",
+                    value: InfoValue::None,
+                    json_value: Value::Null,
+                });
+            }
+
+            // cli.py:1878-1885: install tags (always include the empty tag)
+            let mut install_tag_set: BTreeSet<String> = BTreeSet::new();
+            install_tag_set.insert(String::new());
+            for file_manifest in &manifest.file_manifest_list.elements {
+                for tag in &file_manifest.install_tags {
+                    install_tag_set.insert(tag.clone());
+                }
+            }
+            let install_tags: Vec<String> = install_tag_set.into_iter().collect();
+            let install_tags_human = install_tags
+                .iter()
+                .map(|tag| {
+                    if tag.is_empty() {
+                        "(empty)"
+                    } else {
+                        tag.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            manifest_infos.push(InfoItem {
+                name: "Install tags",
+                json_name: "install_tags",
+                value: InfoValue::Str(install_tags_human),
+                json_value: Value::Array(
+                    install_tags.iter().map(|t| Value::String(t.clone())).collect(),
+                ),
+            });
+
+            // cli.py:1886-1899: file/chunk counts and total sizes
+            manifest_infos.push(InfoItem {
+                name: "Files",
+                json_name: "num_files",
+                value: InfoValue::Str(manifest.file_manifest_list.count.to_string()),
+                json_value: Value::from(manifest.file_manifest_list.count),
+            });
+            manifest_infos.push(InfoItem {
+                name: "Chunks",
+                json_name: "num_chunks",
+                value: InfoValue::Str(manifest.chunk_data_list.count.to_string()),
+                json_value: Value::from(manifest.chunk_data_list.count),
+            });
+            let total_file_size: u64 = manifest
+                .file_manifest_list
+                .elements
+                .iter()
+                .map(|file_manifest| file_manifest.file_size)
+                .sum();
+            let file_size_human =
+                format!("{:.2} GiB", total_file_size as f64 / 1024.0 / 1024.0 / 1024.0);
+            manifest_infos.push(InfoItem {
+                name: "Disk size (uncompressed)",
+                json_name: "disk_size",
+                value: InfoValue::Str(file_size_human),
+                json_value: Value::from(total_file_size),
+            });
+            let total_chunk_size: i64 = manifest
+                .chunk_data_list
+                .elements
+                .iter()
+                .map(|chunk| chunk.file_size)
+                .sum();
+            let chunk_size_human =
+                format!("{:.2} GiB", total_chunk_size as f64 / 1024.0 / 1024.0 / 1024.0);
+            manifest_infos.push(InfoItem {
+                name: "Download size (compressed)",
+                json_name: "download_size",
+                value: InfoValue::Str(chunk_size_human),
+                json_value: Value::from(total_chunk_size),
+            });
+
+            // cli.py:1901-1935: per-install-tag size breakdown
+            let mut tag_disk_size: Vec<Value> = Vec::new();
+            let mut tag_disk_size_human: Vec<String> = Vec::new();
+            let mut tag_download_size: Vec<Value> = Vec::new();
+            let mut tag_download_size_human: Vec<String> = Vec::new();
+            if install_tags.len() > 1 {
+                let longest_tag = install_tags
+                    .iter()
+                    .map(|tag| tag.len())
+                    .max()
+                    .unwrap_or(0)
+                    .max("(empty)".len());
+                for tag in &install_tags {
+                    let human_tag = if tag.is_empty() { "(empty)" } else { tag.as_str() };
+                    let tag_files: Vec<_> = manifest
+                        .file_manifest_list
+                        .elements
+                        .iter()
+                        .filter(|file_manifest| {
+                            file_manifest.install_tags.contains(tag)
+                                || (tag.is_empty() && file_manifest.install_tags.is_empty())
+                        })
+                        .collect();
+                    let tag_file_size: u64 =
+                        tag_files.iter().map(|file_manifest| file_manifest.file_size).sum();
+                    tag_disk_size.push(serde_json::json!({
+                        "tag": tag,
+                        "size": tag_file_size,
+                        "count": tag_files.len(),
+                    }));
+                    let tag_file_size_human = format!(
+                        "{:.2} GiB",
+                        tag_file_size as f64 / 1024.0 / 1024.0 / 1024.0
+                    );
+                    tag_disk_size_human.push(format!(
+                        "{:width$} - {} (Files: {})",
+                        human_tag,
+                        tag_file_size_human,
+                        tag_files.len(),
+                        width = longest_tag
+                    ));
+
+                    let mut tag_chunk_guids: BTreeSet<u128> = BTreeSet::new();
+                    for file_manifest in &tag_files {
+                        for chunk_part in &file_manifest.chunk_parts {
+                            tag_chunk_guids.insert(chunk_part.guid_num());
+                        }
+                    }
+                    let tag_chunk_size: i64 = manifest
+                        .chunk_data_list
+                        .elements
+                        .iter()
+                        .filter(|chunk| tag_chunk_guids.contains(&chunk.guid_num()))
+                        .map(|chunk| chunk.file_size)
+                        .sum();
+                    tag_download_size.push(serde_json::json!({
+                        "tag": tag,
+                        "size": tag_chunk_size,
+                        "count": tag_chunk_guids.len(),
+                    }));
+                    let tag_chunk_size_human = format!(
+                        "{:.2} GiB",
+                        tag_chunk_size as f64 / 1024.0 / 1024.0 / 1024.0
+                    );
+                    tag_download_size_human.push(format!(
+                        "{:width$} - {} (Chunks: {})",
+                        human_tag,
+                        tag_chunk_size_human,
+                        tag_chunk_guids.len(),
+                        width = longest_tag
+                    ));
+                }
+            }
+            manifest_infos.push(InfoItem {
+                name: "Disk size by install tag",
+                json_name: "tag_disk_size",
+                value: if tag_disk_size_human.is_empty() {
+                    InfoValue::Str("N/A".to_string())
+                } else {
+                    InfoValue::List(tag_disk_size_human)
+                },
+                json_value: Value::Array(tag_disk_size),
+            });
+            manifest_infos.push(InfoItem {
+                name: "Download size by install tag",
+                json_name: "tag_download_size",
+                value: if tag_download_size_human.is_empty() {
+                    InfoValue::Str("N/A".to_string())
+                } else {
+                    InfoValue::List(tag_download_size_human)
+                },
+                json_value: Value::Array(tag_download_size),
+            });
+            manifest_infos.push(InfoItem {
+                name: "Is preload",
+                json_name: "is_preloaded",
+                value: InfoValue::Bool(is_preloaded),
+                json_value: Value::Bool(is_preloaded),
+            });
+        }
+
+        // cli.py:1938-1980: output
+        if !args.json {
+            if !game_infos.is_empty() {
+                println!("\nGame Information:");
+                for info_item in &game_infos {
+                    print_info_item(info_item);
+                }
+            }
+            if !install_infos.is_empty() {
+                println!("\nInstallation information:");
+                for info_item in &install_infos {
+                    print_info_item(info_item);
+                }
+            }
+            if !manifest_infos.is_empty() {
+                println!("\nManifest information:");
+                for info_item in &manifest_infos {
+                    print_info_item(info_item);
+                }
+            }
+            if game_infos.is_empty() && install_infos.is_empty() && manifest_infos.is_empty() {
+                println!("No game information available.");
+            }
+        } else {
+            let mut game_json = serde_json::Map::new();
+            for info_item in &game_infos {
+                game_json.insert(info_item.json_name.to_string(), info_item.json_value.clone());
+            }
+            let mut install_json = serde_json::Map::new();
+            for info_item in &install_infos {
+                install_json.insert(info_item.json_name.to_string(), info_item.json_value.clone());
+            }
+            let mut manifest_json = serde_json::Map::new();
+            for info_item in &manifest_infos {
+                manifest_json.insert(
+                    info_item.json_name.to_string(),
+                    info_item.json_value.clone(),
+                );
+            }
+            let mut json_out = serde_json::Map::new();
+            json_out.insert(
+                "game".to_string(),
+                if game_json.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(game_json)
+                },
+            );
+            json_out.insert(
+                "install".to_string(),
+                if install_json.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(install_json)
+                },
+            );
+            json_out.insert(
+                "manifest".to_string(),
+                if manifest_json.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(manifest_json)
+                },
+            );
+            Self::print_json(&Value::Object(json_out), self.pretty_json);
+        }
+
         Ok(())
     }
 
@@ -4123,6 +5412,69 @@ impl LegendaryCLI {
     /// TEMPORARY STUB - replaced by task-11 section 8 (achievements).
     pub fn achievements(&mut self, _args: &AchievementsArgs) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Human-readable value of an info item (the cli.py InfoItem.value field).
+/// Python's dynamic value is None/bool/str/list/dict; numbers are carried as
+/// their string form for display while the JSON output (InfoItem.json_value)
+/// keeps the native JSON number.
+enum InfoValue {
+    None,
+    Bool(bool),
+    Str(String),
+    List(Vec<String>),
+    Dict(Vec<(String, String)>),
+}
+
+impl InfoValue {
+    /// Render the value the way cli.py:1939-1951 print_info_item does for the
+    /// scalar branches (Python str(bool) is True/False).
+    fn to_display(&self) -> String {
+        match self {
+            InfoValue::None => "(None)".to_string(),
+            InfoValue::Bool(value) => {
+                if *value {
+                    "True".to_string()
+                } else {
+                    "False".to_string()
+                }
+            }
+            InfoValue::Str(value) => value.clone(),
+            InfoValue::List(_) | InfoValue::Dict(_) => String::new(),
+        }
+    }
+}
+
+/// Port of the InfoItem namedtuple (cli.py:1664): a label for the human-readable
+/// output, a key for the JSON output, plus both value representations.
+struct InfoItem {
+    name: &'static str,
+    json_name: &'static str,
+    value: InfoValue,
+    json_value: Value,
+}
+
+/// Port of the cli.py:1939-1951 print_info_item closure: the list/dict branches
+/// mirror Python print(' + ', x) spacing (the separator adds a second space).
+fn print_info_item(item: &InfoItem) {
+    match &item.value {
+        InfoValue::None => println!("- {}: (None)", item.name),
+        InfoValue::List(list) => {
+            println!("- {}:", item.name);
+            for list_item in list {
+                println!(" +  {}", list_item);
+            }
+        }
+        InfoValue::Dict(dict) => {
+            println!("- {}:", item.name);
+            for (key, value) in dict {
+                println!(" +  {} : {}", key, value);
+            }
+        }
+        InfoValue::Bool(_) | InfoValue::Str(_) => {
+            println!("- {}: {}", item.name, item.value.to_display());
+        }
     }
 }
 
