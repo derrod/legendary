@@ -135,3 +135,8 @@ dmypy.json
 testing/
 stuff/
 dist_pyinstaller/
+
+# Rust
+/target
+.cargo/
+GOAL-STATE.md

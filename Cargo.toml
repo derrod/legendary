@@ -1,0 +1,45 @@
+[package]
+name = "legendary"
+version = "0.21.1"
+edition = "2021"
+description = "Free and open-source replacement for the Epic Games Launcher application"
+license = "GPL-3.0-or-later"
+authors = ["Rodney <rodney@rodney.io>"]
+repository = "https://github.com/derrod/legendary"
+readme = "README.md"
+
+[dependencies]
+aes = "0.8"
+anyhow = "1"
+base64 = "0.22"
+bitflags = "2"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+env_logger = "0.11"
+flate2 = "1"
+fs2 = "0.4"
+hex = "0.4"
+ini = "1"
+log = "0.4"
+open = "5"
+plist = "1"
+reqwest = { version = "0.12", features = ["blocking", "json", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+shlex = "1"
+tempfile = "3"
+thiserror = "2"
+url = "2"
+urlencoding = "2"
+uuid = { version = "1", features = ["v4"] }
+wildmatch = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[[bin]]
+name = "legendary"
+path = "src/main.rs"
