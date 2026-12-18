@@ -38,17 +38,25 @@ use log::{debug, error, info, warn};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::io::{self, BufRead, Write as _};
+use std::io::{self, BufRead, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::core::LegendaryCore;
-use crate::lfs::crossover::mac_is_valid_bottle;
-use crate::lfs::utils::validate_files;
+use crate::lfs::crossover::{
+    mac_find_crossover_apps,
+    mac_get_bottle_path,
+    mac_get_crossover_bottles,
+    mac_get_crossover_version,
+    mac_is_crossover_running,
+    mac_is_valid_bottle,
+};
+use crate::lfs::eos::{add_registry_entries, query_registry_entries, remove_registry_entries};
+use crate::lfs::utils::{clean_filename, validate_files};
 use crate::lfs::wine_helpers::{case_insensitive_file_search, get_shell_folders, read_registry};
 use crate::models::game::{Game, InstalledGame, SaveGameFile, SaveGameStatus, VerifyResult};
 use crate::models::json_manifest::JSONManifest;
 use crate::models::manifest::Manifest;
-use crate::utils::cli::{get_boolean_choice, strtobool};
+use crate::utils::cli::{get_boolean_choice, get_int_choice, strtobool};
 use crate::utils::env::is_windows_mac_or_pyi;
 use crate::version::{CODENAME, VERSION};
 
@@ -1303,11 +1311,11 @@ fn run() -> Result<()> {
 }
 
 // ============================================================================
-// TEMPORARY STUBS - replaced by task-11 sections 2-8.
+// Dispatch notes - task-11 sections 2-8 are complete; no stubs remain.
 //
-// Dispatch-target stubs only. Private Python helpers (_launch_third_party in
-// section 3, _handle_postinstall in section 4, _handle_uninstaller in section
-// 5) are stubbed by their own sections, not here.
+// Private Python helpers (_launch_third_party in section 3, _handle_postinstall
+// in section 4, _handle_uninstaller in section 5) were ported by their own
+// sections.
 //
 // Signature note: handlers take &mut self (not &self) because LegendaryCore
 // methods are &mut self in this port.
@@ -5936,23 +5944,896 @@ impl LegendaryCLI {
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 8 (eos-overlay).
-    pub fn manage_eos_overlay(&mut self, _args: &EosOverlayArgs) -> Result<()> {
+    /// Port of the manage_eos_overlay handler (cli.py:2241-2421).
+    ///
+    /// Deviations:
+    /// - Python mutates args.bottle/args.prefix while resolving the prefix;
+    ///   the handler receives &EosOverlayArgs, so the resolved values live in
+    ///   local variables (bottle, app_prefix, prefix).
+    /// - os.path.normpath (cli.py:2324, 2328, 2408, 2411) becomes the local
+    ///   normalize_overlay_path helper, which mirrors the private core.rs
+    ///   normalize_path; mixed separators collapse to the platform separator,
+    ///   which Python ntpath/posixpath would keep.
+    /// - query_registry_entries returns overlay_path as a Vec<String> (Python
+    ///   reads a scalar); the first entry is used, empty string when unset.
+    /// - Errors from prepare_overlay_install/finish_overlay_install/
+    ///   remove_overlay_install propagate as anyhow errors (Python shows a
+    ///   traceback); downloader errors are logged and skip the finish step,
+    ///   mirroring the Python try/except/else.
+    /// - get_boolean_choice IO errors are treated as a no (unwrap_or(false)),
+    ///   per the S7 precedent.
+    /// - dlm.logging_queue/start/join (cli.py:2396-2398) becomes dlm.run;
+    ///   this port has no downloader logging queue (section 4 precedent).
+    pub fn manage_eos_overlay(&mut self, args: &EosOverlayArgs) -> Result<()> {
+        // cli.py:2242-2272: resolve the prefix (non-Windows only).
+        let mut prefix: Option<String> = None;
+        let mut bottle = args.bottle.clone();
+        let mut app_prefix = args.prefix.clone();
+
+        if !cfg!(windows) {
+            if let Some(app) = args.app.as_deref() {
+                let app_name = self.resolve_aliases(app);
+                // cli.py:2247-2248: the bottle may come from the app config.
+                if cfg!(target_os = "macos") {
+                    bottle = self.core.lgd.config.get(&app_name, "crossover_bottle");
+                }
+                // cli.py:2250-2251: WINEPREFIX from the .env section, then the
+                // per-app wine_prefix (which wins when present).
+                let from_env = self
+                    .core
+                    .lgd
+                    .config
+                    .get(&format!("{}.env", app_name), "WINEPREFIX");
+                app_prefix = self
+                    .core
+                    .lgd
+                    .config
+                    .get(&app_name, "wine_prefix")
+                    .or(from_env);
+            }
+
+            if cfg!(target_os = "macos") {
+                if let Some(bottle_name) = bottle.as_deref() {
+                    if !mac_is_valid_bottle(bottle_name) {
+                        error!("Invalid bottle specified.");
+                        return Ok(());
+                    }
+                    prefix = Some(mac_get_bottle_path(bottle_name));
+                }
+            }
+            if prefix.is_none() {
+                if let Some(prefix_arg) = app_prefix.as_deref() {
+                    if !Path::new(prefix_arg).exists() {
+                        error!("Prefix {:?} does not exist.", prefix_arg);
+                        return Ok(());
+                    }
+                    prefix = Some(prefix_arg.to_string());
+                } else if !matches!(
+                    args.action,
+                    OverlayAction::Info | OverlayAction::Install | OverlayAction::Remove | OverlayAction::Update
+                ) {
+                    error!("Need either --prefix, --bottle, or --app for this command.");
+                    return Ok(());
+                }
+            }
+
+            if let Some(prefix_path) = prefix.as_deref() {
+                if !Path::new(prefix_path).exists() {
+                    error!("Prefix {:?} does not exist.", prefix_path);
+                    return Ok(());
+                } else {
+                    info!("Using prefix {:?}", prefix_path);
+                }
+            }
+        }
+
+        if args.action == OverlayAction::Info {
+            // cli.py:2274-2280
+            let install_info = self
+                .core
+                .lgd
+                .get_overlay_install_info()
+                .map(|igame| (igame.version.clone(), igame.install_path.clone()));
+            match &install_info {
+                Some((version, install_path)) => {
+                    info!("Installed version: {}", version);
+                    info!("Installed path: {}", install_path);
+                }
+                None => {
+                    info!("No Legendary-managed installation found.");
+                }
+            }
+
+            if !cfg!(windows) && prefix.is_none() {
+                return Ok(());
+            }
+
+            // cli.py:2285-2289
+            let reg_paths = query_registry_entries(prefix.as_deref());
+            let available_installs = self.core.search_overlay_installs(prefix.as_deref());
+            info!("Found available Overlay installations in:");
+            for install in &available_installs {
+                info!(" - {}", install);
+            }
+
+            // cli.py:2291-2297
+            let registry_overlay_path = first_registry_overlay_path(&reg_paths);
+            let overlay_enabled = !registry_overlay_path.is_empty()
+                && LegendaryCore::is_overlay_install(&registry_overlay_path);
+            info!(
+                "Overlay enabled: {}",
+                if overlay_enabled { "Yes" } else { "No" }
+            );
+            info!("Enabled Overlay path: {}", registry_overlay_path);
+
+            // cli.py:2299-2306: Vulkan overlays, sorted (BTreeSet).
+            let mut vulkan_overlays: BTreeSet<String> = BTreeSet::new();
+            if let Some(entries) = reg_paths.get("vulkan_hkcu") {
+                vulkan_overlays.extend(entries.iter().cloned());
+            }
+            if let Some(entries) = reg_paths.get("vulkan_hklm") {
+                vulkan_overlays.extend(entries.iter().cloned());
+            }
+            if !vulkan_overlays.is_empty() {
+                info!("Enabled Vulkan layers:");
+                for vk_overlay in &vulkan_overlays {
+                    info!(" - {}", vk_overlay);
+                }
+            } else {
+                info!("No enabled Vulkan layers.");
+            }
+        } else if args.action == OverlayAction::Enable {
+            // cli.py:2308-2335
+            let mut path = match args.path.clone() {
+                Some(path) => path,
+                None => {
+                    // .map ends the get_overlay_install_info borrow before the
+                    // &mut self search call below (a Rust 2021 if-let temporary
+                    // would live through the else branch and conflict).
+                    let managed_path = self
+                        .core
+                        .lgd
+                        .get_overlay_install_info()
+                        .map(|igame| igame.install_path.clone());
+                    match managed_path {
+                        Some(path) => path,
+                        None => {
+                            let available_installs =
+                                self.core.search_overlay_installs(prefix.as_deref());
+                            if available_installs.is_empty() {
+                                error!("No EOS overlay installs found!");
+                                return Ok(());
+                            }
+                            available_installs[0].clone()
+                        }
+                    }
+                }
+            };
+
+            if !LegendaryCore::is_overlay_install(&path) {
+                error!("Not a valid Overlay installation: {}", path);
+                return Ok(());
+            }
+
+            path = normalize_overlay_path(&path);
+            let reg_paths = query_registry_entries(prefix.as_deref());
+            let old_path = first_registry_overlay_path(&reg_paths);
+            if !old_path.is_empty() {
+                if normalize_overlay_path(&old_path) == path {
+                    info!("Overlay already enabled, nothing to do.");
+                    return Ok(());
+                } else {
+                    info!(
+                        "Updating overlay registry entries from {:?} to {:?}",
+                        old_path, path
+                    );
+                }
+                remove_registry_entries(prefix.as_deref());
+            }
+            add_registry_entries(&path, prefix.as_deref());
+            info!("Enabled overlay at: {}", path);
+        } else if args.action == OverlayAction::Disable {
+            // cli.py:2337-2346
+            info!("Disabling overlay (removing registry keys)..");
+            let reg_paths = query_registry_entries(prefix.as_deref());
+            let old_path = first_registry_overlay_path(&reg_paths);
+            remove_registry_entries(prefix.as_deref());
+            // If the install is not managed by Legendary, show the --path form.
+            if self.core.is_overlay_installed() {
+                info!("To re-enable the overlay, run: legendary eos-overlay enable");
+            } else {
+                info!(
+                    "To re-enable the overlay, run: legendary eos-overlay enable --path {:?}",
+                    old_path
+                );
+            }
+        } else if args.action == OverlayAction::Remove {
+            // cli.py:2348-2371
+            if !self.core.is_overlay_installed() {
+                error!("No legendary-managed overlay installation found.");
+                return Ok(());
+            }
+
+            if !self.yes {
+                if !get_boolean_choice("Do you want to uninstall the overlay?", false)
+                    .unwrap_or(false)
+                {
+                    println!("Aborting...");
+                    return Ok(());
+                }
+            }
+
+            info!("Deleting overlay installation...");
+            self.core.remove_overlay_install()?;
+
+            if !cfg!(windows) && prefix.is_none() {
+                info!("Registry entries in prefixes (if any) have not been removed. This shouldn't cause any issues as the overlay will simply fail to load.");
+            } else {
+                info!("Removing registry entries...");
+                remove_registry_entries(prefix.as_deref());
+
+                if !cfg!(windows) {
+                    info!("Registry entries in prefixes other than {:?} were not removed. This shouldn't cause any issues as the overlay will simply fail to load.", prefix);
+                }
+            }
+            info!("Done.");
+        } else {
+            // cli.py:2373-2421: install or update.
+            if args.action == OverlayAction::Update && !self.core.is_overlay_installed() {
+                error!("Overlay not installed, nothing to update.");
+                return Ok(());
+            }
+            info!("Preparing to start overlay install...");
+            let (mut dlm, ares, igame) =
+                self.core.prepare_overlay_install(args.path.as_deref())?;
+
+            // cli.py:2380-2383: skip when the recorded version matches.
+            let old_version = self
+                .core
+                .lgd
+                .get_overlay_install_info()
+                .map(|igame| igame.version.clone());
+            if let Some(old_version) = old_version {
+                if old_version == igame.version {
+                    info!("Installed version is up to date, nothing to do.");
+                    return Ok(());
+                }
+            }
+
+            info!("Install directory: {}", igame.install_path);
+            info!(
+                "Install size: {:.2} MiB",
+                ares.install_size as f64 / 1024.0 / 1024.0
+            );
+            info!(
+                "Download size: {:.2} MiB",
+                ares.dl_size as f64 / 1024.0 / 1024.0
+            );
+
+            if !self.yes {
+                if !get_boolean_choice("Do you want to install the overlay?", true)
+                    .unwrap_or(false)
+                {
+                    println!("Aborting...");
+                    return Ok(());
+                }
+            }
+
+            // cli.py:2394-2403: run the downloader (dlm.run stands in for
+            // logging_queue/start/join).
+            let install_path = igame.install_path.clone();
+            match dlm.run() {
+                Err(err) => {
+                    error!("The following exception occurred while waiting for the downloader to finish: {:?}. Try restarting the process, if it continues to fail please open an issue on GitHub.", err);
+                }
+                Ok(()) => {
+                    self.core.finish_overlay_install(igame)?;
+
+                    if cfg!(windows) || prefix.is_some() {
+                        info!("Finished downloading, setting up overlay...");
+                        let install_path = normalize_overlay_path(&install_path);
+                        let reg_paths = query_registry_entries(prefix.as_deref());
+                        let old_path = first_registry_overlay_path(&reg_paths);
+                        if !old_path.is_empty() {
+                            if normalize_overlay_path(&old_path) != install_path {
+                                info!(
+                                    "Updating overlay registry entries from {:?} to {:?}",
+                                    old_path, install_path
+                                );
+                                remove_registry_entries(prefix.as_deref());
+                            } else {
+                                info!("Registry entries already exist. Done.");
+                                return Ok(());
+                            }
+                        }
+                        add_registry_entries(&install_path, prefix.as_deref());
+                        info!("Done.");
+                    } else {
+                        info!("Overlay has been downloaded. Run {:?} to see available options for enabling the overlay by specifying a prefix, app, or bottle.", "legendary eos-overlay enable -h");
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 8 (crossover).
-    pub fn crossover_setup(&mut self, _args: &CrossoverArgs) -> Result<()> {
+    /// Port of the crossover_setup handler (cli.py:2423-2628).
+    ///
+    /// Deviations:
+    /// - The macOS gate (cli.py:2424-2426) uses logger.fatal in Python, which
+    ///   maps to error! (the log crate has no fatal level); the command
+    ///   returns without a nonzero exit code, as Python does.
+    /// - args.crossover_app/args.crossover_bottle are mutable selection state
+    ///   in Python; the handler receives &CrossoverArgs, so the resolved
+    ///   values live in local variables.
+    /// - get_int_choice/get_boolean_choice IO errors are treated as an
+    ///   invalid choice / a no (unwrap_or_default / unwrap_or(false)), per
+    ///   the S7 precedent; Python would raise on EOF.
+    /// - Missing bottle-candidate fields (cx_versions/compatible_apps) degrade
+    ///   to non-matching instead of KeyError; a missing manifest is an error.
+    /// - Errors from get_available_bottles/prepare_bottle_download/
+    ///   finish_bottle_setup propagate as anyhow errors (Python shows a
+    ///   traceback); downloader errors remove the unfinished bottle and
+    ///   return, mirroring the Python try/except/else.
+    pub fn crossover_setup(&mut self, args: &CrossoverArgs) -> Result<()> {
+        // cli.py:2424-2426
+        if !cfg!(target_os = "macos") {
+            error!("This command is only supported on macOS.");
+            return Ok(());
+        }
+
+        // cli.py:2428-2433
+        let app_name: String;
+        let game: Option<Game>;
+        if args.app_name.is_none() {
+            app_name = "default".to_string();
+            game = None;
+        } else {
+            app_name = self.resolve_aliases(args.app_name.as_deref().unwrap_or_default());
+            game = self.core.get_game(&app_name, false, None)?;
+        }
+
+        // cli.py:2435-2445: reset flow.
+        if args.reset {
+            let prompt = match &game {
+                Some(game) => format!("Reset {:?} crossover configuration?", game.app_title),
+                None => "Reset default crossover configuration?".to_string(),
+            };
+            let y_n = self.yes || get_boolean_choice(&prompt, false).unwrap_or(false);
+            if y_n {
+                self.core.lgd.config.remove_option(&app_name, "crossover_app");
+                self.core.lgd.config.remove_option(&app_name, "crossover_bottle");
+            }
+            return Ok(());
+        }
+
+        // cli.py:2447-2474: resolve the CrossOver app.
+        let mut crossover_app = args.crossover_app.clone();
+        let cx_version: String;
+        if let Some(app) = crossover_app.as_deref() {
+            match mac_get_crossover_version(app).filter(|version| !version.is_empty()) {
+                Some(version) => {
+                    info!("Using CrossOver {} at {}", version, app);
+                    cx_version = version;
+                }
+                None => {
+                    error!("No valid CrossOver install specified!");
+                    return Ok(());
+                }
+            }
+        } else {
+            info!("Looking for CrossOver installs...");
+            let apps = mac_find_crossover_apps();
+            if apps.len() > 1 {
+                println!("\nFound multiple CrossOver installs, please select one:");
+                for (index, (version, path)) in apps.iter().enumerate() {
+                    println!("  {:2}. {} ({})", index + 1, version, path);
+                }
+                println!();
+                let choice = get_int_choice(
+                    "Select a CrossOver install",
+                    Some(1),
+                    Some(1),
+                    Some(apps.len() as i64),
+                    false,
+                )
+                .unwrap_or_default();
+                let choice = match choice {
+                    Some(choice) => choice,
+                    None => {
+                        error!("No valid choice made, aborting.");
+                        std::process::exit(1);
+                    }
+                };
+                // Empty line just to make the output look a little less crammed.
+                println!();
+                let (version, path) = &apps[(choice - 1) as usize];
+                cx_version = version.clone();
+                crossover_app = Some(path.clone());
+            } else if apps.len() == 1 {
+                let (version, path) = &apps[0];
+                cx_version = version.clone();
+                crossover_app = Some(path.clone());
+                info!(
+                    "Found CrossOver {} at {}",
+                    cx_version,
+                    crossover_app.as_deref().unwrap_or_default()
+                );
+            } else {
+                error!("No CrossOver installs found, see https://legendary.gl/crossover-setup for setup instructions");
+                return Ok(());
+            }
+        }
+
+        // cli.py:2476-2580: bottle resolution and the optional download.
+        let mut forced_selection: Option<String> = None;
+        let bottles = mac_get_crossover_bottles();
+
+        if let Some(bottle) = args.crossover_bottle.as_deref() {
+            if !bottles.iter().any(|existing| existing == bottle) {
+                error!("No valid CrossOver bottle specified!");
+                return Ok(());
+            }
+            info!("Using Bottle {:?}", bottle);
+            forced_selection = Some(bottle.to_string());
+        } else if !bottles.iter().any(|existing| existing.starts_with("Legendary"))
+            && !args.download
+        {
+            info!("It is recommended to set up a bottle specifically for Legendary, see https://legendary.gl/crossover-setup for setup instructions.");
+        } else if args.download {
+            warn!("This feature is experimental, and may not work properly. This is not supported by CodeWeavers/CrossOver, please report issues only on the Legendary GitHub or Discord!");
+            if mac_is_crossover_running() {
+                error!("CrossOver is still running, please quit it before proceeding.");
+                return Ok(());
+            }
+
+            info!("Checking available bottles...");
+            let available_bottles = self.core.get_available_bottles()?;
+            let usable_indices: Vec<usize> = if args.disable_version_check {
+                warn!("All available bottles are shown, including possibly incompatible ones.");
+                (0..available_bottles.len()).collect()
+            } else {
+                (0..available_bottles.len())
+                    .filter(|index| {
+                        json_array_contains(available_bottles[*index].get("cx_versions"), &cx_version)
+                    })
+                    .collect()
+            };
+            info!(
+                "Found {} bottle(s) usable with the selected CrossOver version. (Total: {})",
+                usable_indices.len(),
+                available_bottles.len()
+            );
+
+            let install_candidate: Option<usize> = if usable_indices.is_empty() {
+                info!("No usable bottles found, see https://legendary.gl/crossover-setup for manual setup instructions.");
+                None
+            } else {
+                println!("\nFound available bottle(s), please select one:");
+
+                let mut default_choice: Option<i64> = None;
+                for (position, index) in usable_indices.iter().enumerate() {
+                    let bottle = &available_bottles[*index];
+                    let mut extra: Vec<&str> = Vec::new();
+                    if json_array_contains(bottle.get("cx_versions"), &cx_version) {
+                        if json_array_contains(bottle.get("compatible_apps"), &app_name) {
+                            extra.push("recommended");
+                        }
+                        if default_choice.is_none()
+                            && bottle
+                                .get("is_default")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        {
+                            default_choice = Some(position as i64 + 1);
+                            extra.push("default");
+                        }
+                    }
+                    let bottle_name = bottle
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if bottles.iter().any(|existing| existing == bottle_name) {
+                        extra.push("installed");
+                    }
+                    let description = bottle
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if extra.is_empty() {
+                        println!("  {:2}. {} ({})", position + 1, bottle_name, description);
+                    } else {
+                        println!(
+                            "  {:2}. {} ({}) [{}]",
+                            position + 1,
+                            bottle_name,
+                            description,
+                            extra.join(", ")
+                        );
+                    }
+                }
+
+                println!();
+                let choice = get_int_choice(
+                    "Select a bottle (CTRL+C to abort)",
+                    default_choice,
+                    Some(1),
+                    Some(usable_indices.len() as i64),
+                    true,
+                )
+                .unwrap_or_default();
+                let choice = match choice {
+                    Some(choice) => choice,
+                    None => {
+                        error!("No valid choice made, aborting.");
+                        return Ok(());
+                    }
+                };
+                // Empty line just to make the output look a little less crammed.
+                println!();
+                Some(usable_indices[(choice - 1) as usize])
+            };
+
+            if let Some(index) = install_candidate {
+                let install_candidate = &available_bottles[index];
+                let mut bottle_name = install_candidate
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let description = install_candidate
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                info!("Preparing to download {:?} ({})...", bottle_name, description);
+
+                if bottles.iter().any(|existing| existing == &bottle_name) {
+                    warn!("Bottle with the same name already exists!");
+                    print!("Please provide a new name for the bottle [CTRL-C or empty to abort]: ");
+                    io::stdout().flush()?;
+                    let mut new_name = String::new();
+                    io::stdin().read_line(&mut new_name)?;
+                    let new_name = new_name.trim();
+                    if new_name.is_empty() {
+                        error!("No new name provided, aborting.");
+                        return Ok(());
+                    }
+                    bottle_name = clean_filename(new_name).trim().to_string();
+                }
+
+                let manifest_url = install_candidate
+                    .get("manifest")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("bottle candidate has no manifest"))?;
+                let base_url = install_candidate.get("base_url").and_then(Value::as_str);
+                let (mut dlm, ares, path) =
+                    self.core.prepare_bottle_download(&bottle_name, manifest_url, base_url)?;
+
+                info!("Bottle install directory: {}", path);
+                info!(
+                    "Bottle size: {:.2} MiB",
+                    ares.install_size as f64 / 1024.0 / 1024.0
+                );
+                info!(
+                    "Download size: {:.2} MiB",
+                    ares.dl_size as f64 / 1024.0 / 1024.0
+                );
+
+                if !self.yes {
+                    if !get_boolean_choice("Do you want to download the selected bottle?", true)
+                        .unwrap_or(false)
+                    {
+                        println!("Aborting...");
+                        return Ok(());
+                    }
+                }
+
+                match dlm.run() {
+                    Err(err) => {
+                        error!("The following exception occurred while waiting for the downloader: {:?}. Try restarting the process, if it continues to fail please open an issue on GitHub.", err);
+                        // Delete the unfinished bottle.
+                        LegendaryCore::remove_bottle(&bottle_name);
+                        return Ok(());
+                    }
+                    Ok(()) => {
+                        info!("Finished downloading, finalising bottle setup...");
+                        self.core.finish_bottle_setup(&bottle_name)?;
+                        forced_selection = Some(bottle_name);
+                    }
+                }
+            }
+        }
+
+        // cli.py:2582-2613: select the bottle.
+        let mut crossover_bottle = args.crossover_bottle.clone();
+        if bottles.len() > 1 && forced_selection.is_none() {
+            println!("\nFound multiple CrossOver bottles, please select one:");
+
+            let default_choice = if bottles.iter().any(|existing| existing == "Legendary") {
+                bottles
+                    .iter()
+                    .position(|existing| existing == "Legendary")
+                    .map(|position| position as i64 + 1)
+            } else if bottles.iter().any(|existing| existing == "Heroic") {
+                bottles
+                    .iter()
+                    .position(|existing| existing == "Heroic")
+                    .map(|position| position as i64 + 1)
+            } else {
+                None
+            };
+
+            for (index, bottle) in bottles.iter().enumerate() {
+                if Some(index as i64 + 1) == default_choice {
+                    println!("  {:2}. {} (default)", index + 1, bottle);
+                } else {
+                    println!("  {:2}. {}", index + 1, bottle);
+                }
+            }
+            println!();
+
+            let choice = get_int_choice(
+                "Select a bottle",
+                default_choice,
+                Some(1),
+                Some(bottles.len() as i64),
+                false,
+            )
+            .unwrap_or_default();
+            let choice = match choice {
+                Some(choice) => choice,
+                None => {
+                    error!("No valid choice made, aborting.");
+                    std::process::exit(1);
+                }
+            };
+            // Empty line just to make the output look a little less crammed.
+            println!();
+            crossover_bottle = Some(bottles[(choice - 1) as usize].clone());
+        } else if bottles.len() == 1 && forced_selection.is_none() {
+            info!("Found only one bottle: {}", bottles[0]);
+            crossover_bottle = Some(bottles[0].clone());
+        } else if let Some(selection) = forced_selection {
+            crossover_bottle = Some(selection);
+        } else {
+            error!("No Bottles found, see https://legendary.gl/crossover-setup for setup instructions.");
+            return Ok(());
+        }
+
+        // cli.py:2615-2617
+        let crossover_app_value = crossover_app.as_deref().unwrap_or_default();
+        let crossover_bottle_value = crossover_bottle.as_deref().unwrap_or_default();
+        info!(
+            "Current configuration: --crossover-bottle {:?} --crossover-app {:?} ",
+            crossover_bottle_value,
+            crossover_app_value
+        );
+
+        // cli.py:2619-2628
+        let prompt = match &game {
+            Some(game) => format!("Would you like to save these choices for {:?}?", game.app_title),
+            None => "Would you like to save these choices as the default?".to_string(),
+        };
+
+        let y_n = self.yes || get_boolean_choice(&prompt, true).unwrap_or(false);
+        if y_n {
+            self.core.lgd.config.set(&app_name, "crossover_app", Some(crossover_app_value));
+            self.core.lgd.config.set(&app_name, "crossover_bottle", Some(crossover_bottle_value));
+            info!("Saved choices to configuration.");
+        }
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 8 (move).
-    pub fn r#move(&mut self, _args: &MoveArgs) -> Result<()> {
+    /// Port of the move handler (cli.py:2630-2669).
+    ///
+    /// Deviations:
+    /// - os.path.split becomes Path::parent/file_name after replacing
+    ///   backslashes with forward slashes; a trailing-separator install path
+    ///   (no file name) yields an empty folder name.
+    /// - os.rename becomes std::fs::rename. On Windows Python raises
+    ///   FileExistsError when the target exists, while std::fs::rename may
+    ///   replace it, so the target is checked up front on Windows only; the
+    ///   ErrorKind::AlreadyExists arm covers Unix EEXIST and any
+    ///   ERROR_ALREADY_EXISTS the platform reports. The cross-drive arm keys
+    ///   on raw errno 18 (EXDEV), exactly as Python does (the Windows
+    ///   cross-volume winerror 17 falls into the unknown-error arm there and
+    ///   here).
+    /// - The quoted command hint keeps the Python wording; the nested quotes
+    ///   around the new path render via Debug formatting.
+    /// - install_game errors propagate (Python shows a traceback).
+    pub fn r#move(&mut self, args: &MoveArgs) -> Result<()> {
+        // cli.py:2631-2634
+        if !self.core.lgd.lock_installed() {
+            error!("Failed to acquire installed data lock, only one instance of Legendary may install/import/move applications at a time.");
+            return Ok(());
+        }
+
+        // cli.py:2636-2640
+        let app_name = self.resolve_aliases(&args.app_name);
+        let mut igame = match self.core.get_installed_game(&app_name, true) {
+            Some(igame) => igame,
+            None => {
+                error!("No installed game found for {:?}", app_name);
+                return Ok(());
+            }
+        };
+
+        // cli.py:2642-2644
+        let normalized = igame.install_path.replace('\\', "/");
+        let path = Path::new(&normalized);
+        let game_folder = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let old_base = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let new_path = Path::new(&args.new_path).join(&game_folder);
+        let new_path_text = new_path.to_string_lossy().into_owned();
+        info!(
+            "Moving {:?} from {:?} to {:?}",
+            game_folder,
+            old_base,
+            args.new_path
+        );
+
+        // cli.py:2646-2665
+        if !args.skip_move {
+            // Windows-only pre-check: Python os.rename raises FileExistsError
+            // on an existing target there (see the method doc).
+            #[cfg(windows)]
+            if new_path.exists() {
+                error!("The target path already contains a folder called {:?}, please remove or rename it first.", game_folder);
+                return Ok(());
+            }
+
+            let move_result = (|| {
+                if !Path::new(&args.new_path).exists() {
+                    std::fs::create_dir_all(&args.new_path)?;
+                }
+                std::fs::rename(&igame.install_path, &new_path)
+            })();
+
+            if let Err(error) = move_result {
+                if error.raw_os_error() == Some(18) {
+                    let command = format!("legendary move {} {:?}", app_name, args.new_path);
+                    error!("Moving to a different drive is not supported. Move the folder manually to {:?} and run {:?} --skip-move", new_path_text, command);
+                } else if error.kind() == ErrorKind::AlreadyExists {
+                    error!("The target path already contains a folder called {:?}, please remove or rename it first.", game_folder);
+                } else {
+                    error!("Moving failed with unknown error {:?}.", error);
+                    let command = format!("legendary move {} {:?}", app_name, args.new_path);
+                    info!("Try moving the folder manually to {:?} and running {:?} --skip-move", new_path_text, command);
+                }
+                return Ok(());
+            }
+        } else {
+            info!("Not moving, just rewriting legendary metadata...");
+        }
+
+        // cli.py:2667-2669
+        igame.install_path = new_path_text;
+        self.core.install_game(&mut igame)?;
+        info!("Finished.");
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 8 (achievements).
-    pub fn achievements(&mut self, _args: &AchievementsArgs) -> Result<()> {
+    /// Port of the achievements handler (cli.py:2671-2716).
+    ///
+    /// Deviations:
+    /// - The login match follows the status-handler precedent (S6): Ok(false)
+    ///   logs and exits 1, Err (ValueError for missing credentials in Python)
+    ///   is ignored and the command continues.
+    /// - Summary lines print values with py_value_str: numbers/strings bare,
+    ///   arrays as comma-separated bracketed lists (Python list repr), nested
+    ///   objects fall back to JSON text (Python prints a single-quoted dict
+    ///   repr).
+    /// - Achievement lines use format_achievement_line; missing fields
+    ///   degrade to empty/zero instead of KeyError, and progress renders with
+    ///   the same one-decimal percent as the Python .1% format spec.
+    /// - get_achievements errors propagate (Python shows a traceback).
+    pub fn achievements(&mut self, args: &AchievementsArgs) -> Result<()> {
+        // cli.py:2672-2674
+        match self.core.login(false) {
+            Ok(true) => {}
+            Ok(false) => {
+                error!("Login failed! Unable to check for EULAs.");
+                std::process::exit(1);
+            }
+            Err(_) => {
+                // ValueError in Python (no saved credentials) would propagate;
+                // the S6 status precedent ignores it and continues.
+            }
+        }
+
+        // cli.py:2676-2680
+        let app_name = self.resolve_aliases(&args.app_name);
+        let game = match self.core.get_game(&app_name, true, None)? {
+            Some(game) => game,
+            None => {
+                error!("No game found for {:?}", app_name);
+                return Ok(());
+            }
+        };
+
+        // cli.py:2682-2685
+        let achievements = match self.core.get_achievements(&game, true)? {
+            Some(achievements) => achievements,
+            None => {
+                info!("No achievements found for {:?}", game.app_name);
+                return Ok(());
+            }
+        };
+
+        // cli.py:2687-2689
+        if args.json {
+            Self::print_json(&achievements, self.pretty_json);
+            return Ok(());
+        }
+
+        // cli.py:2691-2696
+        println!("* Achievements for {:?}", game.app_title);
+        println!(
+            "  Total achievements: {}",
+            py_value_str(achievements.get("total_achievements"))
+        );
+        println!(
+            "  Completed achievements: {}",
+            py_value_str(achievements.get("user_unlocked"))
+        );
+        println!(
+            "  Total XP: {}",
+            py_value_str(achievements.get("total_product_xp"))
+        );
+        println!(
+            "  Player XP: {}",
+            py_value_str(achievements.get("user_xp"))
+        );
+        println!(
+            "  Player awards: {}",
+            py_value_str(achievements.get("user_awards"))
+        );
+
+        // cli.py:2698-2704
+        for (key, title) in [
+            ("completed", "Completed"),
+            ("in_progress", "In progress"),
+            ("uninitiated", "Uninitiated"),
+        ] {
+            println!("* {}", title);
+            if let Some(items) = achievements.get(key).and_then(Value::as_array) {
+                for achievement in items {
+                    println!("{}", format_achievement_line(achievement));
+                }
+            }
+        }
+
+        // cli.py:2706-2709
+        if args.show_hidden {
+            println!("* Hidden");
+            if let Some(items) = achievements.get("hidden").and_then(Value::as_array) {
+                for achievement in items {
+                    println!("{}", format_achievement_line(achievement));
+                }
+            }
+        }
+
+        // cli.py:2711-2714
+        let count = ["completed", "in_progress", "uninitiated", "hidden"]
+            .iter()
+            .map(|key| {
+                achievements
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .map_or(0, |items| items.len())
+            })
+            .sum::<usize>();
+        info!("Found {} achievements", count);
+
         Ok(())
     }
 }
@@ -6004,6 +6885,87 @@ fn read_service_response(response: &Value) -> String {
     } else {
         "Unknown error (API error message missing)".to_string()
     }
+}
+
+/// Normalize a path the way Python os.path.normpath does for the overlay
+/// registry comparisons (cli.py:2324, 2328, 2408, 2411): collapse . and ..
+/// components and duplicate separators. Mirrors the private core.rs
+/// normalize_path; mixed separators collapse to the platform separator,
+/// which Python ntpath/posixpath would keep.
+fn normalize_overlay_path(path: &str) -> String {
+    Path::new(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<String>>()
+        .join(std::path::MAIN_SEPARATOR_STR)
+}
+
+/// First overlay_path entry of query_registry_entries: Python reads a scalar
+/// registry value there, while the port returns a Vec (empty when unset).
+fn first_registry_overlay_path(reg_paths: &HashMap<String, Vec<String>>) -> String {
+    reg_paths
+        .get("overlay_path")
+        .and_then(|paths| paths.first())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// True when the JSON value is an array containing the string needle
+/// (Python membership on the cx_versions/compatible_apps lists).
+fn json_array_contains(value: Option<&Value>, needle: &str) -> bool {
+    value
+        .and_then(Value::as_array)
+        .map_or(false, |items| {
+            items.iter().any(|item| item.as_str() == Some(needle))
+        })
+}
+
+/// Render an optional JSON value the way Python f-strings render the
+/// achievements summary fields: null becomes None, strings and numbers print
+/// bare, arrays print as a comma-separated bracketed list (Python list
+/// repr). Nested objects fall back to their JSON text (Python would print a
+/// single-quoted dict repr).
+fn py_value_str(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "None".to_string(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => {
+            let rendered: Vec<String> = items
+                .iter()
+                .map(|item| py_value_str(Some(item)))
+                .collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Render one achievement line (cli.py:2704, 2709):
+/// " - {display_name} | {xp}XP | {description} | Progress: {progress:.1%} |
+/// Completed on: {unlock_date}".
+///
+/// Deviations: missing fields degrade to empty/zero instead of KeyError;
+/// unlock_date null prints None like Python; progress renders with the same
+/// one-decimal percent as the Python .1% format spec.
+fn format_achievement_line(achievement: &Value) -> String {
+    let display_name = achievement
+        .get("display_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let xp = py_value_str(achievement.get("xp"));
+    let description = achievement
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let progress = achievement
+        .get("progress")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let unlock_date = py_value_str(achievement.get("unlock_date"));
+    format!(
+        " - {} | {}XP | {} | Progress: {:.1}% | Completed on: {}",
+        display_name, xp, description, progress * 100.0, unlock_date
+    )
 }
 
 /// Human-readable value of an info item (the cli.py InfoItem.value field).
