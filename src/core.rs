@@ -5121,7 +5121,7 @@ fn get_disk_free_space(path: &str) -> Result<i64> {
 
     let c_path = std::ffi::CString::new(path)
         .map_err(|e| anyhow!("invalid path: {}", e))?;
-    let mut buf = std::mem::zeroed::<StatVfs>();
+    let mut buf = unsafe { std::mem::zeroed::<StatVfs>() };
     let rc = unsafe { statvfs(c_path.as_ptr(), &mut buf) };
     if rc != 0 {
         return Err(anyhow!("statvfs failed for {}", path));

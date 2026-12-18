@@ -19,6 +19,8 @@ use std::path::PathBuf;
 use winreg::HKEY;
 
 use log::debug;
+#[cfg(not(windows))]
+use log::error;
 use serde_json::json;
 
 use crate::models::game::Game;
