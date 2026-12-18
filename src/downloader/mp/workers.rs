@@ -386,7 +386,7 @@ fn copy_chunk<W: Write>(dst: &mut W, src_path: &Path, offset: i64, size: i64) ->
         src.seek(SeekFrom::Start(offset as u64))?;
     }
     let mut data = Vec::new();
-    src.by_ref().take(size as u64).read_to_end(&mut data)?;
+    src.take(size as u64).read_to_end(&mut data)?;
     dst.write_all(&data)?;
     Ok(())
 }

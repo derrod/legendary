@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use log::{debug, error, info, warn};
 use serde_json::{Map, Value};
+use fs2::FileExt;
 use thiserror::Error;
 use crate::lfs::utils::{clean_filename, get_dir_size as fs_get_dir_size, LockedJSONData, sort_json_keys};
 use crate::models::config::LGDConf;
@@ -50,6 +51,8 @@ pub enum Error {
     NullValue(String),
     #[error("game {0} does not exist in metadata DB")]
     UnknownGame(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -169,12 +172,12 @@ impl LGDLFS {
         // Add opt-out options with explainers
         if config.get("Legendary", "disable_update_check").is_none() {
             config.set("Legendary", "; Disables the automatic update check", None);
-            config.set("Legendary", "disable_update_check", "false");
+            config.set("Legendary", "disable_update_check", Some("false"));
         }
         let disable_notice = if is_windows_mac_or_pyi() { "false" } else { "true" };
         if config.get("Legendary", "disable_update_notice").is_none() {
             config.set("Legendary", "; Disables the notice about an available update on exit", None);
-            config.set("Legendary", "disable_update_notice", disable_notice);
+            config.set("Legendary", "disable_update_notice", Some(disable_notice));
         }
 
         let installed_path = path.join("installed.json");
@@ -238,6 +241,7 @@ impl LGDLFS {
     /// the returned guard goes out of scope (see `userdata`).
     pub fn userdata_lock(&mut self) -> Result<LockedJSONData> {
         LockedJSONData::new(&self.path.join("user.json").to_string_lossy())
+            .map_err(|e| Error::Other(e.to_string()))
     }
 
     pub fn userdata(&mut self) -> Option<&Value> {
@@ -569,7 +573,7 @@ impl LGDLFS {
                 }
             }
         }
-        self.config.write(&self.config_path)
+        self.config.write(&self.config_path).map_err(|e| Error::Other(e.to_string()))
     }
 
     pub fn get_dir_size(&self) -> u64 {
@@ -735,6 +739,7 @@ impl LGDLFS {
             }
         }
     }
+}
 
 /// Read a JSON file, logging failures and returning None on any error.
 fn read_json_logged(path: PathBuf, context: &str) -> Option<Value> {
@@ -795,5 +800,5 @@ fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0),
+        .unwrap_or(0)
 }
