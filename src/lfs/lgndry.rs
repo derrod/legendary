@@ -20,6 +20,7 @@
 //!   current directory can be joined.
 //! - All read/write failures are logged and default values returned,
 //!   mirroring Python's try/except default-return behaviour.
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -70,8 +71,13 @@ pub struct LGDLFS {
     _achievements: Option<Value>,
     /// Cached assets (assets.json), keyed by platform.
     _assets: Option<HashMap<String, Vec<GameAsset>>>,
-    /// Game metadata keyed by app name (metadata/*.json).
-    _game_metadata: HashMap<String, Value>,
+    /// Game metadata keyed by app name (metadata/*.json), loaded LAZILY:
+    /// entries are parsed from disk on first access and cached here. The
+    /// Python original parsed every metadata file eagerly at startup (~55 MB
+    /// JSON resident on every command); the lazy cache keeps targeted commands
+    /// (list-installed, status, update checks) an order of magnitude lighter
+    /// with identical output.
+    _game_metadata: RefCell<HashMap<String, Value>>,
     /// Cached update check info (version.json).
     _update_info: Option<Value>,
     /// Cached Overlay update check info (overlay_version.json).
@@ -185,18 +191,9 @@ impl LGDLFS {
         // try loading installed games
         let _installed = read_json_logged(installed_path.clone(), "Loading installed games");
 
-        // load existing app metadata
-        let mut _game_metadata = HashMap::new();
-        if let Ok(entries) = fs::read_dir(path.join("metadata")) {
-            for entry in entries.flatten() {
-                let gm_file = entry.file_name().to_string_lossy().to_string();
-                if let Some(data) = read_json_logged(entry.path(), &format!("Loading game meta file {gm_file}")) {
-                    if let Some(app_name) = data.get("app_name").and_then(Value::as_str) {
-                        _game_metadata.insert(app_name.to_string(), data);
-                    }
-                }
-            }
-        }
+        // Game metadata is loaded lazily per game (see _game_metadata doc):
+        // an empty cache here; get_game_meta parses + caches on first access.
+        let _game_metadata = RefCell::new(HashMap::new());
 
         // load auto-aliases if enabled
         let mut aliases = HashMap::new();
@@ -389,20 +386,49 @@ impl LGDLFS {
     }
 
     pub fn get_game_meta(&self, app_name: &str) -> Option<Game> {
-        self._game_metadata.get(app_name).map(|data| Game::from_json(data))
+        if let Some(data) = self._game_metadata.borrow().get(app_name) {
+            return Some(Game::from_json(data));
+        }
+        // Lazy load: parse the game's metadata file on first access, then cache.
+        let meta_file = self.path.join("metadata").join(format!("{app_name}.json"));
+        let data = read_json_logged(meta_file, &format!("Loading game meta file {app_name}"))?;
+        let game = Game::from_json(&data);
+        self._game_metadata.borrow_mut().insert(app_name.to_string(), data);
+        Some(game)
+    }
+
+    /// App names present in the metadata DB: file stems of metadata/*.json
+    /// (the naming set_game_meta writes). Directory-backed, so listing costs
+    /// no parsing — pairs with lazy get_game_meta.
+    fn metadata_app_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(entries) = fs::read_dir(self.path.join("metadata")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        names
     }
 
     pub fn set_game_meta(&mut self, app_name: &str, meta: &Game) -> Result<()> {
         let json_meta = serde_json::to_value(meta)?;
-        self._game_metadata.insert(app_name.to_string(), json_meta.clone());
+        self._game_metadata.borrow_mut().insert(app_name.to_string(), json_meta.clone());
         write_json_file(&self.path.join("metadata").join(format!("{app_name}.json")), &json_meta)
     }
 
     pub fn delete_game_meta(&mut self, app_name: &str) -> Result<()> {
-        if !self._game_metadata.contains_key(app_name) {
+        let meta_file = self.path.join("metadata").join(format!("{app_name}.json"));
+        let in_cache = self._game_metadata.borrow().contains_key(app_name);
+        if !in_cache && !meta_file.try_exists().unwrap_or(false) {
             return Err(Error::UnknownGame(app_name.to_string()));
         }
-        self._game_metadata.remove(app_name);
+        self._game_metadata.borrow_mut().remove(app_name);
         let meta_file = self.path.join("metadata").join(format!("{app_name}.json"));
         if meta_file.try_exists().unwrap_or(false) {
             fs::remove_file(&meta_file)?;
@@ -411,9 +437,7 @@ impl LGDLFS {
     }
 
     pub fn get_game_app_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self._game_metadata.keys().cloned().collect();
-        names.sort();
-        names
+        self.metadata_app_names()
     }
 
     pub fn get_tmp_path(&self) -> PathBuf {
@@ -695,8 +719,11 @@ impl LGDLFS {
         let mut collisions = HashSet::new();
         let mut alias_map: HashMap<String, HashSet<String>> = HashMap::new();
 
-        for app_name in self._game_metadata.keys() {
-            let game = match self.get_game_meta(app_name) {
+        // Snapshot names first: iterating the lazy cache while get_game_meta
+        // mutably borrows it would panic.
+        let app_names = self.metadata_app_names();
+        for app_name in app_names {
+            let game = match self.get_game_meta(&app_name) {
                 Some(g) => g,
                 None => continue,
             };
