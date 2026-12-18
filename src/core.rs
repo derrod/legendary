@@ -16,7 +16,12 @@ use crate::lfs::wine_helpers::{case_insensitive_path_search, get_shell_folders, 
 use crate::models::chunk::Chunk;
 use crate::models::config::LGDConf;
 use crate::models::game::{Achievements, Game, GameAsset, InstalledGame, LaunchParameters, SaveGameFile, SaveGameStatus, Sidecar};
-use crate::models::manifest::Manifest;
+use crate::models::manifest::{Manifest, ManifestComparison};
+use crate::models::json_manifest::JSONManifest;
+use crate::models::downloading::{AnalysisResult, ConditionCheckResult};
+use crate::downloader::mp::manager::DLManager;
+use crate::lfs::utils::clean_filename;
+use crate::utils::game_workarounds::{is_opt_enabled, get_exe_override};
 use crate::utils::egl_crypt::decrypt_epic_data;
 use crate::utils::env::is_windows_mac_or_pyi;
 use crate::utils::game_workarounds::update_workarounds;
@@ -26,7 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
+use sha1::{Digest, Sha1};
 use base64::{engine::general_purpose, Engine as _};
 use log::{debug, error, info, warn};
 use reqwest::blocking::Client;
@@ -34,6 +40,9 @@ use reqwest::cookie::CookieStore;
 use reqwest::header::HeaderValue;
 use reqwest::StatusCode;
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
+use url::Url;
+use hex;
 
 /// The core orchestrator, port of Python `LegendaryCore`.
 ///
@@ -763,12 +772,6 @@ impl LegendaryCore {
         Ok(())
     }
 
-    /// TEMPORARY STUB for core.py:1374 `is_installed` (section 5).
-    /// Real body: `self._is_installed(app_name)`.
-    fn is_installed(&self, _app_name: &str) -> bool {
-        false
-    }
-
     /// TEMPORARY STUB for core.py:2139 `egl_sync_enabled` (section 6).
     /// Real body reads the lgd config egl_sync flag.
     fn egl_sync_enabled(&self) -> bool {
@@ -779,24 +782,15 @@ impl LegendaryCore {
     /// Python returns None; call sites ignore the result.
     fn egl_sync(&mut self, _app_name: Option<&str>) {}
 
-    /// TEMPORARY STUB for core.py:1386 `load_manifest` (section 5 ports it).
-    /// Python dispatches on a leading '{': JSONManifest.read_all vs
-    /// Manifest.read_all. The JSON branch is deferred to S5: JSONManifest is
-    /// not a Manifest subtype in Rust, so S5 must decide enum/conversion and
-    /// adapt the S4 call sites if the return type differs.
-    fn load_manifest(data: &[u8]) -> Result<Manifest> {
-        if data.first() == Some(&b'{') {
-            return Err(anyhow!("JSON save manifests pending section 5 (core.py:1386)"));
-        }
-        Manifest::read_all(data)
-    }
+    /// TEMPORARY STUB for core.py:2026 `egl_export` (section 6 ports it).
+    /// S5 install_game call site ignores the result; Python may return data.
+    fn egl_export(&mut self, _app_name: &str) {}
 
-    /// TEMPORARY STUB for core.py:1818 `get_default_install_dir` (section 5).
-    /// Real body: config Legendary install_dir/mac_install_dir with
-    /// expanduser fallbacks ('~/Applications' Mac, '~/Games' otherwise).
-    fn get_default_install_dir(&self, _platform: &str) -> PathBuf {
-        PathBuf::new()
-    }
+    /// TEMPORARY STUB for core.py:2065 `egl_uninstall` (section 6 ports it).
+    /// NOTE: Python has a third param delete_root_directory=True that the S5
+    /// call site does not pass; S6 must adapt that call site when porting.
+    fn egl_uninstall(&mut self, _igame: &InstalledGame, _delete_files: bool) {}
+
 }
 
 // ===================================================================
@@ -3888,3 +3882,1310 @@ impl LegendaryCore {
     fn set_file_mtime(_path: &str, _secs: i64) {
         warn!("Setting file modification time is not supported on this platform");
     }
+
+// ===================================================================
+// Section 5 (task-10): core.py:1359-1884 - game status queries,
+// manifest loading, CDN/download preparation, install/uninstall.
+// ===================================================================
+
+impl LegendaryCore {
+    /// Port of Python is_offline_game (core.py:1359-1360).
+    pub fn is_offline_game(&self, app_name: &str) -> bool {
+        config_getbool(&self.lgd.config, app_name, "offline", false)
+    }
+
+    /// Port of Python is_noupdate_game (core.py:1362-1363).
+    pub fn is_noupdate_game(&self, app_name: &str) -> bool {
+        config_getbool(&self.lgd.config, app_name, "skip_update_check", false)
+    }
+
+    /// Port of Python is_latest (core.py:1365-1372).
+    ///
+    /// Deviation: Python raises ValueError when the app is not in the asset
+    /// list; the port returns an anyhow error with the same message.
+    pub fn is_latest(&mut self, app_name: &str) -> Result<bool> {
+        let installed = self
+            .get_installed_game(app_name, true)
+            .ok_or_else(|| anyhow!("Game {} is not installed", app_name))?;
+
+        let assets = self.get_assets(true, None)?;
+        for ass in &assets {
+            if ass.app_name == app_name {
+                return Ok(ass.build_version == installed.version);
+            }
+        }
+        // if we get here something is very wrong
+        Err(anyhow!("Could not find {} in asset list!", app_name))
+    }
+
+    /// Port of Python is_installed (core.py:1374-1375).
+    ///
+    /// Replaces the temporary stub. Delegates to _is_installed which uses
+    /// the raw (non-syncing) installed-game lookup.
+    pub fn is_installed(&mut self, app_name: &str) -> bool {
+        self._is_installed(app_name)
+    }
+
+    /// Port of Python _is_installed (core.py:1377-1378).
+    fn _is_installed(&mut self, app_name: &str) -> bool {
+        self._get_installed_game(app_name).is_some()
+    }
+
+    /// Port of Python is_dlc (core.py:1380-1384).
+    ///
+    /// Deviation: Python raises ValueError('Game unknown!') when the game
+    /// meta is missing; the port returns an anyhow error.
+    pub fn is_dlc(&self, app_name: &str) -> Result<bool> {
+        match self.lgd.get_game_meta(app_name) {
+            Some(meta) => Ok(meta.is_dlc()),
+            None => Err(anyhow!("Game unknown!")),
+        }
+    }
+
+    /// Port of Python load_manifest (core.py:1386-1391, staticmethod).
+    ///
+    /// Dispatches on a leading byte: JSON manifests (starting with '{') are
+    /// parsed via JSONManifest::read_all, binary manifests via
+    /// Manifest::read_all. Both branches return Manifest, so no enum or
+    /// conversion is needed - JSONManifest::read_all already produces a
+    /// Manifest (see src/models/json_manifest.rs:80).
+    fn load_manifest(data: &[u8]) -> Result<Manifest> {
+        if data.first() == Some(&b'{') {
+            JSONManifest::read_all(data)
+        } else {
+            Manifest::read_all(data)
+        }
+    }
+
+    /// Port of Python get_installed_manifest (core.py:1393-1396).
+    ///
+    /// Returns the raw manifest bytes and the base URLs from the installed
+    /// game entry. The manifest may be None if the file is missing.
+    pub fn get_installed_manifest(
+        &mut self,
+        app_name: &str,
+    ) -> Result<(Option<Vec<u8>>, Vec<String>)> {
+        let igame = self
+            ._get_installed_game(app_name)
+            .ok_or_else(|| anyhow!("Game {} is not installed", app_name))?;
+        let old_bytes = self
+            .lgd
+            .load_manifest(app_name, &igame.version, Some(&igame.platform))?;
+        Ok((old_bytes, igame.base_urls))
+    }
+
+    /// Port of Python get_cdn_urls (core.py:1398-1422).
+    ///
+    /// Fetches the manifest response from the EGS API and extracts the CDN
+    /// manifest URLs, base URLs, manifest hash, preload flag, and secrets.
+    ///
+    /// Deviation: Python passes no label to get_game_manifest (the EGS
+    /// client uses its default); the Rust EPCAPI::get_game_manifest requires
+    /// an explicit label, so "Live" is passed (matching the existing
+    /// get_assets call site at core.rs:1265).
+    pub fn get_cdn_urls(
+        &self,
+        game: &Game,
+        platform: &str,
+    ) -> Result<(Vec<String>, Vec<String>, String, bool, HashMap<String, String>)> {
+        let namespace = game
+            .namespace()
+            .ok_or_else(|| anyhow!("Game {} has no namespace", game.app_name))?;
+        let catalog_item_id = game
+            .catalog_item_id()
+            .ok_or_else(|| anyhow!("Game {} has no catalog item id", game.app_name))?;
+
+        let m_api_r = self.egs.get_game_manifest(
+            &namespace,
+            &catalog_item_id,
+            &game.app_name,
+            platform,
+            "Live",
+        )?;
+
+        // never seen this outside the launcher itself, but if it happens: PANIC!
+        let elements = m_api_r
+            .get("elements")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("Manifest response has no elements"))?;
+        if elements.len() > 1 {
+            bail!("Manifest response has more than one element!");
+        }
+        let element = elements
+            .first()
+            .ok_or_else(|| anyhow!("Manifest response has no elements"))?;
+
+        let manifest_hash = element
+            .get("hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Manifest element has no hash"))?;
+        let manifest_is_preloaded: bool = element
+            .get("isPreloaded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let manifest_secrets: HashMap<String, String> = element
+            .get("secrets")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_str().map(|s| (k.clone(), s.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut base_urls: Vec<String> = Vec::new();
+        let mut manifest_urls: Vec<String> = Vec::new();
+
+        let manifests = element
+            .get("manifests")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("Manifest element has no manifests array"))?;
+
+        for manifest in manifests {
+            let uri = manifest
+                .get("uri")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Manifest entry has no uri"))?;
+            // rpartition('/')[0] - everything before the last '/'
+            let base_url = uri.rsplit_once('/').map(|(before, _)| before).unwrap_or("");
+            if !base_urls.iter().any(|u| u == base_url) {
+                base_urls.push(base_url.to_string());
+            }
+
+            if let Some(query_params) = manifest.get("queryParams").and_then(Value::as_array) {
+                let params: Vec<String> = query_params
+                    .iter()
+                    .filter_map(|p| {
+                        let name = p.get("name").and_then(Value::as_str)?;
+                        let value = p.get("value").and_then(Value::as_str)?;
+                        Some(format!("{}={}", name, value))
+                    })
+                    .collect();
+                manifest_urls.push(format!("{}?{}", uri, params.join("&")));
+            } else {
+                manifest_urls.push(uri.to_string());
+            }
+        }
+
+        Ok((
+            manifest_urls,
+            base_urls,
+            manifest_hash.to_string(),
+            manifest_is_preloaded,
+            manifest_secrets,
+        ))
+    }
+
+    /// Port of Python get_cdn_manifest (core.py:1424-1453).
+    ///
+    /// Downloads the manifest from the CDN URLs returned by get_cdn_urls,
+    /// trying each URL in order until one succeeds. Verifies the SHA1 hash.
+    ///
+    /// Deviation: Python uses unauth_session.get with a 10-second timeout;
+    /// the Rust unauth_get has no per-request timeout (the client default
+    /// applies). The Python for/else is mirrored with a loop + flag.
+    pub fn get_cdn_manifest(
+        &self,
+        game: &Game,
+        platform: &str,
+        disable_https: bool,
+    ) -> Result<(Vec<u8>, Vec<String>, bool, HashMap<String, String>)> {
+        let (mut manifest_urls, base_urls, manifest_hash, manifest_is_preloaded, manifest_secrets) =
+            self.get_cdn_urls(game, platform)?;
+
+        if manifest_urls.is_empty() {
+            bail!("No manifest URLs returned by API");
+        }
+
+        if disable_https {
+            manifest_urls = manifest_urls
+                .iter()
+                .map(|url| url.replace("https://", "http://"))
+                .collect();
+        }
+
+        let mut manifest_bytes: Option<Vec<u8>> = None;
+        let mut last_status: u16 = 0;
+
+        for url in &manifest_urls {
+            debug!("Trying to download manifest from {:?}...", url);
+            match self.egs.unauth_get(url) {
+                Ok((status, content)) => {
+                    last_status = status;
+                    if status == 200 {
+                        manifest_bytes = Some(content);
+                        break;
+                    } else {
+                        warn!(
+                            "Unable to download manifest from {:?} (status: {}), trying next URL...",
+                            url::Url::parse(url)
+                                .map(|u| u.host_str().unwrap_or("").to_string())
+                                .unwrap_or_default(),
+                            status
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "Unable to download manifest from {:?} (Exception: {:?}), trying next URL...",
+                        url::Url::parse(url)
+                            .map(|u| u.host_str().unwrap_or("").to_string())
+                            .unwrap_or_default(),
+                        e
+                    );
+                }
+            }
+        }
+
+        let manifest_bytes = manifest_bytes.ok_or_else(|| {
+            anyhow!(
+                "Unable to get manifest from any CDN URL, last result: {}",
+                last_status
+            )
+        })?;
+
+        // Verify SHA1 hash
+        let mut hasher = Sha1::new();
+        hasher.update(&manifest_bytes);
+        let digest = hasher.finalize();
+        let hash_hex = hex::encode(digest);
+        if hash_hex != manifest_hash {
+            bail!("Manifest sha hash mismatch!");
+        }
+
+        Ok((manifest_bytes, base_urls, manifest_is_preloaded, manifest_secrets))
+    }
+
+    /// Port of Python get_uri_manifest (core.py:1455-1466).
+    ///
+    /// Downloads a manifest from a URI (HTTP) or reads it from a local file.
+    /// Returns the manifest bytes and base URLs (empty for local files).
+    pub fn get_uri_manifest(&self, uri: &str) -> Result<(Vec<u8>, Vec<String>)> {
+        if uri.starts_with("http") {
+            let (status, content) = self.egs.unauth_get(uri)?;
+            if status != 200 {
+                bail!("Failed to download manifest from {}: status {}", uri, status);
+            }
+            // Derive base URL from the URI (rpartition('/')[0])
+            let base_urls = vec![
+                uri.rsplit_once('/')
+                    .map(|(before, _)| before)
+                    .unwrap_or("")
+                    .to_string(),
+            ];
+            Ok((content, base_urls))
+        } else {
+            let data = std::fs::read(uri)
+                .map_err(|e| anyhow!("Failed to read manifest file {}: {}", uri, e))?;
+            Ok((data, Vec::new()))
+        }
+    }
+
+    /// Port of Python get_delta_manifest (core.py:1468-1474).
+    ///
+    /// Fetches an optimized delta manifest from the CDN. Returns None if
+    /// the build IDs are the same or the delta is not available.
+    pub fn get_delta_manifest(
+        &self,
+        base_url: &str,
+        old_build_id: &str,
+        new_build_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        if old_build_id == new_build_id {
+            return Ok(None);
+        }
+
+        let url = format!(
+            "{}/Deltas/{}/{}.delta",
+            base_url, new_build_id, old_build_id
+        );
+        let (status, content) = self.egs.unauth_get(&url)?;
+        if status == 200 {
+            Ok(Some(content))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Port of Python prepare_download (core.py:1476-1702).
+    ///
+    /// Prepares a download by loading/parsing manifests, determining the
+    /// install path, creating a DLManager, running analysis, and building
+    /// the InstalledGame metadata. Returns the DLManager, analysis result,
+    /// and the installed-game entry to be persisted after a successful
+    /// download.
+    ///
+    /// Deviations:
+    /// - Python uses a Queue for status updates; the Rust DLManager uses a
+    ///   crossbeam Sender. The caller provides an optional Sender.
+    /// - Python filter arguments accept a string or list; the port takes
+    ///   Option<Vec<String>>.
+    /// - Python returns (DLManager, AnalysisResult, InstalledGame); the type
+    ///   annotation says ManifestMeta but the code returns InstalledGame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_download(
+        &mut self,
+        game: &mut Game,
+        base_game: Option<&Game>,
+        base_path: &str,
+        max_shm: i64,
+        max_workers: usize,
+        force: bool,
+        disable_patching: bool,
+        game_folder: &str,
+        override_manifest: &str,
+        override_old_manifest: &str,
+        override_base_url: &str,
+        platform: &str,
+        file_prefix_filter: Option<Vec<String>>,
+        file_exclude_filter: Option<Vec<String>>,
+        file_install_tag: Option<Vec<String>>,
+        dl_optimizations: bool,
+        dl_timeout: f64,
+        repair: bool,
+        repair_use_latest: bool,
+        disable_delta: bool,
+        override_delta_manifest: &str,
+        egl_guid: &str,
+        preferred_cdn: Option<&str>,
+        disable_https: bool,
+        bind_ip: Option<&str>,
+        status_q: Option<std::sync::mpsc::Sender<crate::models::downloading::UIUpdate>>,
+    ) -> Result<(DLManager, AnalysisResult, InstalledGame)> {
+        // --- load old manifest (core.py:1488-1504) ---
+        let mut old_manifest: Option<Manifest> = None;
+
+        if !override_old_manifest.is_empty() {
+            info!("Overriding old manifest with {:?}", override_old_manifest);
+            let (old_bytes, _) = self.get_uri_manifest(override_old_manifest)?;
+            old_manifest = Some(Self::load_manifest(&old_bytes)?);
+        } else if !disable_patching && !force && self.is_installed(&game.app_name) {
+            let (old_bytes, base_urls) = self.get_installed_manifest(&game.app_name)?;
+            if !base_urls.is_empty() && game.base_urls.is_empty() {
+                game.base_urls = base_urls;
+            }
+
+            if old_bytes.is_none() {
+                error!("Could not load old manifest, patching will not work!");
+            } else {
+                old_manifest = Some(Self::load_manifest(&old_bytes.unwrap())?);
+            }
+        }
+
+        let mut base_urls = game.base_urls.clone();
+
+        // --- disable_https config (core.py:1509-1510) ---
+        let disable_https = disable_https
+            || config_getbool(&self.lgd.config, "Legendary", "disable_https", false);
+
+        // --- get new manifest (core.py:1512-1525) ---
+        let mut manifest_secrets: HashMap<String, String> = HashMap::new();
+        let new_manifest_data;
+
+        if !override_manifest.is_empty() {
+            info!("Overriding manifest with {:?}", override_manifest);
+            let (data, _base_urls) = self.get_uri_manifest(override_manifest)?;
+            // FIXME: Populate manifest secrets
+            manifest_secrets = HashMap::new();
+            // if override manifest has a base URL use that instead
+            if !_base_urls.is_empty() {
+                base_urls = _base_urls;
+            }
+            new_manifest_data = data;
+        } else {
+            let (data, bu, _, secrets) =
+                self.get_cdn_manifest(game, platform, disable_https)?;
+            // overwrite base urls in metadata with current ones to avoid using old/dead CDNs
+            base_urls = bu;
+            game.base_urls = base_urls.clone();
+            // save base urls to game metadata
+            self.lgd.set_game_meta(&game.app_name, game)?;
+            manifest_secrets = secrets;
+            new_manifest_data = data;
+        }
+
+        // --- parse and decrypt manifest (core.py:1527-1536) ---
+        info!("Parsing game manifest...");
+        let mut new_manifest = Self::load_manifest(&new_manifest_data)?;
+        if !new_manifest.decrypt(&manifest_secrets) {
+            bail!("Decrypting manifest failed, key was missing, preloading isnt implemented yet");
+        }
+
+        debug!("Base urls: {:?}", base_urls);
+        // save manifest with version name as well for testing/downgrading/etc.
+        // (build_version extracted first: save_manifest needs &mut new_manifest)
+        let build_version = new_manifest.meta.build_version.clone();
+        self.lgd.save_manifest(
+            &game.app_name,
+            &mut new_manifest,
+            &build_version,
+            Some(platform),
+        )?;
+
+        // --- delta manifest (core.py:1538-1557) ---
+        let mut disable_delta = disable_delta;
+        if (!override_old_manifest.is_empty() || !override_manifest.is_empty())
+            && override_delta_manifest.is_empty()
+        {
+            disable_delta = true;
+        }
+        if let (Some(ref mut old_m), Some(ref mut new_m)) = (&mut old_manifest, Some(&mut new_manifest)) {
+            if old_m.meta.build_id() == new_m.meta.build_id() {
+                disable_delta = true;
+            }
+        }
+        if old_manifest.is_some() && !disable_delta {
+            let delta_manifest_data = if !override_delta_manifest.is_empty() {
+                info!("Overriding delta manifest with {:?}", override_delta_manifest);
+                let (data, _) = self.get_uri_manifest(override_delta_manifest)?;
+                Some(data)
+            } else {
+                self.get_delta_manifest(
+                    &base_urls[0],
+                    old_manifest.as_mut().unwrap().meta.build_id(),
+                    &new_manifest.meta.build_id(),
+                )?
+            };
+            if let Some(data) = delta_manifest_data {
+                let delta_manifest = Self::load_manifest(&data)?;
+                info!(
+                    "Using optimized delta manifest to upgrade from build {:?} to {:?}...",
+                    old_manifest.as_mut().unwrap().meta.build_id(),
+                    new_manifest.meta.build_id()
+                );
+                new_manifest.apply_delta_manifest(&delta_manifest);
+            } else {
+                debug!("No Delta manifest received from CDN.");
+            }
+        }
+
+        // --- determine install path (core.py:1559-1601) ---
+        let app_name_for_path = if let Some(bg) = base_game {
+            bg.app_name.as_str()
+        } else {
+            game.app_name.as_str()
+        };
+        let igame = self.get_installed_game(app_name_for_path, true);
+        let mut install_path: String;
+
+        if let Some(ref ig) = igame {
+            install_path = ig.install_path.clone();
+            // make sure to re-use the epic guid we assigned on first install
+            if !game.is_dlc() && !ig.egl_guid.is_empty() {
+                // egl_guid = ig.egl_guid  (handled below via mutable binding)
+            }
+        } else {
+            let mut game_folder = game_folder.to_string();
+            if game_folder.is_empty() {
+                if game.is_dlc() {
+                    if let Some(bg) = base_game {
+                        game_folder = bg
+                            .metadata
+                            .get("customAttributes")
+                            .and_then(|ca| ca.get("FolderName"))
+                            .and_then(|fn_| fn_.get("value"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&bg.app_name)
+                            .to_string();
+                    }
+                } else {
+                    game_folder = game
+                        .metadata
+                        .get("customAttributes")
+                        .and_then(|ca| ca.get("FolderName"))
+                        .and_then(|fn_| fn_.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&game.app_name)
+                        .to_string();
+                }
+            }
+
+            let mut base_path_owned = base_path.to_string();
+            if base_path_owned.is_empty() {
+                base_path_owned = self.get_default_install_dir(platform).to_string_lossy().to_string();
+
+                if platform == "Mac" {
+                    // if we're on mac and the path to the binary does not start with
+                    // <something>.app, treat it as if it were a Windows game instead
+                    // and install it to the default folder.
+                    let all_app = new_manifest.file_manifest_list.elements.iter().all(|fm| {
+                        let first_seg = fm.filename.split('/').next().unwrap_or("");
+                        first_seg.to_lowercase().contains(".app")
+                    });
+                    if all_app {
+                        // If it is a .app omit the game folder
+                        game_folder = String::new();
+                    } else {
+                        base_path_owned = self
+                            .get_default_install_dir("Windows")
+                            .to_string_lossy()
+                            .to_string();
+                    }
+                }
+            }
+
+            // make sure base directory actually exists (but do not create game dir)
+            if !Path::new(&base_path_owned).exists() {
+                info!("{:?} does not exist, creating...", base_path_owned);
+                std::fs::create_dir_all(&base_path_owned)
+                    .map_err(|e| anyhow!("Failed to create base path {}: {}", base_path_owned, e))?;
+            }
+
+            install_path = Path::new(&base_path_owned)
+                .join(game_folder.trim())
+                .to_string_lossy()
+                .to_string();
+            // normalize (remove . and .. components)
+            install_path = normalize_path(&install_path);
+        }
+
+        // --- check write access (core.py:1595-1601) ---
+        let base_path_check = Path::new(&install_path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if Path::new(&install_path).exists() {
+            if !is_writeable(&install_path) {
+                bail!("No write access to {:?}", install_path);
+            }
+        } else if !is_writeable(&base_path_check) {
+            bail!("No write access to {:?}", base_path_check);
+        }
+
+        info!("Install path: {:?}", install_path);
+
+        // --- repair/resume/force (core.py:1604-1617) ---
+        let mut force = force;
+        let resume_file: Option<PathBuf>;
+        if repair {
+            if !repair_use_latest {
+                if let Some(ref om) = old_manifest {
+                    // use installed manifest for repairs instead of updating
+                    new_manifest = om.clone();
+                }
+            }
+            old_manifest = None;
+
+            let filename = clean_filename(&format!("{}.repair", game.app_name));
+            resume_file = Some(self.lgd.get_tmp_path().join(filename));
+            force = false;
+        } else if !force {
+            let filename = clean_filename(&format!("{}.resume", game.app_name));
+            resume_file = Some(self.lgd.get_tmp_path().join(filename));
+        } else {
+            resume_file = None;
+        }
+
+        // --- select CDN base URL (core.py:1619-1643) ---
+        let mut base_url: Option<String> = None;
+        if !override_base_url.is_empty() {
+            info!("Overriding base URL with {:?}", override_base_url);
+            base_url = Some(override_base_url.to_string());
+        } else {
+            let mut pref_cdn = preferred_cdn.map(|s| s.to_string());
+            if pref_cdn.is_none() {
+                pref_cdn = self.lgd.config.get("Legendary", "preferred_cdn");
+            }
+            if let Some(pref) = pref_cdn {
+                let mut found = false;
+                for url in &base_urls {
+                    if url.contains(&pref) {
+                        base_url = Some(url.clone());
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    warn!("Preferred CDN {:?} unavailable, using default selection.", pref);
+                }
+            }
+        }
+        // Use first, fail if none known
+        if base_url.is_none() {
+            if base_urls.is_empty() {
+                bail!("No base URLs found, please try again.");
+            }
+            base_url = Some(base_urls[0].clone());
+        }
+
+        let mut base_url = base_url.unwrap();
+        if disable_https {
+            base_url = base_url.replace("https://", "http://");
+        }
+
+        debug!("Using base URL: {:?}", base_url);
+        // scheme, cdn_host = base_url.split('/')[0:3:2]
+        let parts: Vec<&str> = base_url.split('/').collect();
+        let scheme = parts.first().copied().unwrap_or("");
+        let cdn_host = parts.get(2).copied().unwrap_or("");
+        info!("Selected CDN: {} ({})", cdn_host, scheme.trim_end_matches(':'));
+
+        // --- max_shm / max_workers (core.py:1645-1655) ---
+        let mut max_shm = max_shm;
+        if max_shm == 0 {
+            max_shm = self
+                .lgd
+                .config
+                .get("Legendary", "max_memory")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(2048);
+        }
+
+        let process_opt = if dl_optimizations
+            || is_opt_enabled(&game.app_name, &new_manifest.meta.build_version)
+        {
+            info!("Download order optimizations are enabled.");
+            true
+        } else {
+            false
+        };
+
+        let mut max_workers = max_workers;
+        if max_workers == 0 {
+            max_workers = self
+                .lgd
+                .config
+                .get("Legendary", "max_workers")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+        }
+
+        // --- create DLManager (core.py:1657-1659) ---
+        let mut dlm = DLManager::new(
+            PathBuf::from(&install_path),
+            base_url,
+            manifest_secrets.clone(),
+            None, // cache_dir
+            status_q,
+            max_workers,
+            1.0, // update_interval (Python default)
+            dl_timeout,
+            resume_file,
+            max_shm * 1024 * 1024,
+            bind_ip.map(|s| s.to_string()),
+            platform.starts_with("Win"),
+        );
+
+        // --- run analysis (core.py:1660-1665) ---
+        let anlres = dlm.run_analysis(
+            &new_manifest,
+            old_manifest.as_ref(),
+            !disable_patching,
+            !force,
+            file_prefix_filter,
+            file_exclude_filter,
+            // clone: Python passes the list by reference; the port reuses it below
+            file_install_tag.clone(),
+            process_opt,
+        )?;
+
+        // --- build prereq info (core.py:1667-1670) ---
+        let prereq = if !new_manifest.meta.prereq_ids.is_empty() {
+            let mut map = Map::new();
+            map.insert("ids".to_string(), json!(new_manifest.meta.prereq_ids));
+            map.insert("name".to_string(), json!(new_manifest.meta.prereq_name));
+            map.insert("path".to_string(), json!(new_manifest.meta.prereq_path));
+            map.insert("args".to_string(), json!(new_manifest.meta.prereq_args));
+            Some(Value::Object(map))
+        } else {
+            None
+        };
+
+        // --- build uninstaller info (core.py:1672-1675) ---
+        let uninstaller = if !new_manifest.meta.uninstall_action_path.is_empty() {
+            let mut map = Map::new();
+            map.insert("path".to_string(), json!(new_manifest.meta.uninstall_action_path));
+            map.insert("args".to_string(), json!(new_manifest.meta.uninstall_action_args));
+            Some(Value::Object(map))
+        } else {
+            None
+        };
+
+        // --- offline / OT flags (core.py:1677-1678) ---
+        let offline = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|ca| ca.get("CanRunOffline"))
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("true");
+        let ot = game
+            .metadata
+            .get("customAttributes")
+            .and_then(|ca| ca.get("OwnershipToken"))
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("false")
+            .to_lowercase();
+
+        let mut file_install_tag = file_install_tag.unwrap_or_default();
+        if file_install_tag.is_empty() {
+            // Python: if file_install_tag is None: file_install_tag = []
+            // (already handled by unwrap_or_default)
+        }
+
+        // --- override exe (core.py:1683-1690) ---
+        let mut executable = new_manifest.meta.launch_exe.clone();
+        if platform != "Mac" {
+            if let Some(exe_override) = get_exe_override(&game.app_name) {
+                let exe_override_l = exe_override.to_lowercase();
+                // make sure that override exe even exists
+                if new_manifest
+                    .file_manifest_list
+                    .elements
+                    .iter()
+                    .any(|fm| fm.filename.to_lowercase() == exe_override_l)
+                {
+                    info!(
+                        "Launch exe will be changed from {:?} to {:?} for compatibility",
+                        executable, exe_override
+                    );
+                    executable = exe_override;
+                }
+            }
+        }
+
+        // --- resolve egl_guid (core.py:1562-1564) ---
+        let mut egl_guid = egl_guid.to_string();
+        if let Some(ref ig) = igame {
+            if !game.is_dlc() && !ig.egl_guid.is_empty() {
+                egl_guid = ig.egl_guid.clone();
+            }
+        }
+
+        // --- build InstalledGame (core.py:1692-1700) ---
+        let igame = InstalledGame {
+            app_name: game.app_name.clone(),
+            title: game.app_title.clone(),
+            version: new_manifest.meta.build_version.clone(),
+            prereq_info: prereq,
+            manifest_path: override_manifest.to_string(),
+            base_urls: base_urls.clone(),
+            install_path: install_path.clone(),
+            executable,
+            launch_parameters: new_manifest.meta.launch_command.clone(),
+            can_run_offline: offline == "true",
+            requires_ot: ot == "true",
+            is_dlc: base_game.is_some(),
+            install_size: anlres.install_size,
+            egl_guid,
+            install_tags: file_install_tag,
+            platform: platform.to_string(),
+            uninstaller,
+            needs_verification: false,
+            save_path: None,
+            is_preloaded: false,
+        };
+
+        Ok((dlm, anlres, igame))
+    }
+
+    /// Port of Python check_installation_conditions (core.py:1704-1816, staticmethod).
+    ///
+    /// Checks various conditions that may prevent a successful installation
+    /// (disk space, anticheat, Uplay, EOS, etc.) and returns warnings/failures.
+    ///
+    /// Deviation: Python uses shutil.disk_usage for free space; the port uses
+    /// a platform-specific helper (get_disk_free_space).
+    pub fn check_installation_conditions(
+        analysis: &AnalysisResult,
+        install: &InstalledGame,
+        game: &Game,
+        updating: bool,
+        ignore_space_req: bool,
+    ) -> Result<ConditionCheckResult> {
+        let mut failures: HashSet<String> = HashSet::new();
+        let mut warnings: HashSet<String> = HashSet::new();
+
+        // if on linux, check for eac in the files (core.py:1713-1723)
+        if cfg!(not(windows)) {
+            if let Some(ref mc) = analysis.manifest_comparison {
+                for f in &mc.added {
+                    let flower = f.to_lowercase();
+                    if flower.contains("easyanticheat") {
+                        warnings.insert("(Linux) This game uses EasyAntiCheat and may not run on linux".to_string());
+                    } else if flower.contains("beclient") {
+                        warnings.insert("(Linux) This game uses BattlEye and may not run on linux".to_string());
+                    } else if flower.contains("equ8.dll") {
+                        warnings.insert("(Linux) This game is using EQU8 anticheat and may not run on linux".to_string());
+                    } else if flower == "fna.dll" || flower == "xna.dll" {
+                        warnings.insert("(Linux) This game is using XNA/FNA and may not run in WINE".to_string());
+                    }
+                }
+            }
+        }
+
+        // core.py:1725-1728
+        if install.requires_ot {
+            warnings.insert("This game requires an ownership verification token and likely uses Denuvo DRM.".to_string());
+        }
+        if !install.can_run_offline {
+            warnings.insert("This game is not marked for offline use (may still work).".to_string());
+        }
+
+        // core.py:1730-1747: disk space check
+        let base_path = Path::new(&install.install_path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if Path::new(&base_path).exists() {
+            let min_disk_space = analysis.disk_space_delta;
+            match get_disk_free_space(&base_path) {
+                Ok(free) => {
+                    if free < min_disk_space {
+                        let free_gib = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let required_gib = min_disk_space as f64 / (1024.0 * 1024.0 * 1024.0);
+                        if ignore_space_req {
+                            warnings.insert(format!(
+                                "Potentially not enough available disk space! {:.2} GiB < {:.2} GiB",
+                                free_gib, required_gib
+                            ));
+                        } else {
+                            failures.insert(format!(
+                                "Not enough available disk space! {:.2} GiB < {:.2} GiB",
+                                free_gib, required_gib
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to check disk space for {:?}: {}", base_path, e);
+                }
+            }
+        } else {
+            failures.insert(format!(
+                "Install path \"{}\" does not exist, make sure all necessary mounts are available. If you previously deleted the game folder without uninstalling, run \"legendary uninstall -y {}\" first.",
+                base_path, game.app_name
+            ));
+        }
+
+        // core.py:1749-1756: check for Uplay-only games
+        let mut uplay_required = false;
+        let executables: Vec<String> = if let Some(ref mc) = analysis.manifest_comparison {
+            mc.added
+                .iter()
+                .filter(|f| {
+                    let lower = f.to_lowercase();
+                    lower.ends_with(".exe") && !f.starts_with("Installer/")
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if !updating {
+            let has_non_uplay = executables.iter().any(|e| !e.to_lowercase().contains("uplay"));
+            let has_uplay = executables.iter().any(|e| e.to_lowercase().contains("uplay"));
+            if !has_non_uplay && has_uplay {
+                uplay_required = true;
+                failures.insert("This game requires installation via Uplay and does not ship executable game files.".to_string());
+            }
+        }
+
+        // core.py:1758-1761: check prereq for Uplay
+        if let Some(ref prereq_info) = install.prereq_info {
+            if let Some(path) = prereq_info.get("path").and_then(Value::as_str) {
+                let prereq_path = path.to_lowercase();
+                if prereq_path.contains("uplay") || prereq_path.contains("ubisoft") {
+                    uplay_required = true;
+                }
+            }
+        }
+
+        // core.py:1763-1765: check if game launches via Uplay
+        if install.executable == "UplayLaunch.exe" {
+            uplay_required = true;
+        }
+
+        // core.py:1767-1770: check for external account linking
+        if let Some(partner_link) = game.partner_link_type() {
+            if partner_link != "ubisoft" {
+                warnings.insert(format!(
+                    "This game requires linking to \"{}\", this is currently unsupported and the game may not work.",
+                    partner_link
+                ));
+            }
+        }
+
+        // core.py:1772-1780: Uplay/Ubisoft Connect warning
+        let is_ubisoft = game.partner_link_type().as_deref() == Some("ubisoft");
+        if uplay_required || is_ubisoft {
+            if cfg!(windows) {
+                warnings.insert("This game requires installation of Uplay/Ubisoft Connect, direct installation via Uplay is recommended. Use \"legendary activate --uplay\" and follow the instructions.".to_string());
+            } else {
+                warnings.insert("This game requires installation of Uplay/Ubisoft Connect, direct installation via Uplay running in WINE (e.g. using Lutris) is recommended. Use \"legendary activate --uplay\" and follow the instructions.".to_string());
+            }
+        }
+
+        // core.py:1782-1799: Detect 2K Launcher
+        if install.executable.to_lowercase().contains("2klauncher") {
+            warnings.insert("This game uses the 2K Launcher which is does not work with Legendary. Consult the Legendary or EpicLinux Wikis for workarounds (e.g. exe override).".to_string());
+            // suggest alternative EXEs
+            let mut alts: Vec<String> = Vec::new();
+            if let Some(ref mc) = analysis.manifest_comparison {
+                let mut all_files: HashSet<String> = HashSet::new();
+                all_files.extend(mc.added.iter().cloned());
+                all_files.extend(mc.unchanged.iter().cloned());
+                all_files.extend(mc.changed.iter().cloned());
+                let mut sorted: Vec<String> = all_files.into_iter().collect();
+                sorted.sort();
+                for fname in sorted {
+                    let fname_l = fname.to_lowercase();
+                    if fname_l.ends_with(".exe") {
+                        if fname_l.contains("prereq") || fname_l.contains("2klauncher") {
+                            continue;
+                        }
+                        alts.push(fname);
+                    }
+                }
+            }
+            let alt_str = alts.iter().map(|alt| format!("   + {}", alt)).collect::<Vec<String>>().join("\n");
+            warnings.insert(format!(
+                "You may want to consider trying one of the following executables (see README for launch parameter/config option usage):\n{}",
+                alt_str
+            ));
+        }
+
+        // core.py:1801-1814: Detect EOS service
+        if let Some(ref mc) = analysis.manifest_comparison {
+            let eos_installer = mc.added.iter().find(|f| f.to_lowercase().contains("epiconlineservicesinstaller"));
+            let has_bootstrapper = mc.added.iter().any(|f| f.to_lowercase().contains("eosbootstrapper"));
+
+            if let Some(installer) = eos_installer {
+                warnings.insert(format!(
+                    "This game ships the Epic Online Services Windows service, it may have to be installed for the game to work properly. To do so, run \"{}\" inside the game directory after the install has finished.",
+                    installer
+                ));
+            } else if has_bootstrapper {
+                warnings.insert("This game ships the Epic Online Services bootstrapper. The Epic Online Services Windows service may have to be installed manually for the game to function properly.".to_string());
+            }
+        }
+
+        Ok(ConditionCheckResult {
+            failures: Some(failures),
+            warnings: Some(warnings),
+        })
+    }
+
+    /// Port of Python get_default_install_dir (core.py:1818-1822).
+    ///
+    /// Replaces the temporary stub. Returns the configured install directory
+    /// for the given platform, with expanduser fallbacks.
+    pub fn get_default_install_dir(&self, platform: &str) -> PathBuf {
+        if platform == "Mac" {
+            let dir = self
+                .lgd
+                .config
+                .get("Legendary", "mac_install_dir")
+                .unwrap_or_else(|| "~/Applications".to_string());
+            expanduser(&dir)
+        } else {
+            let dir = self
+                .lgd
+                .config
+                .get("Legendary", "install_dir")
+                .unwrap_or_else(|| "~/Games".to_string());
+            expanduser(&dir)
+        }
+    }
+
+    /// Port of Python install_game (core.py:1824-1832).
+    ///
+    /// Installs a game by saving its metadata and optionally syncing with EGL.
+    /// Returns the prereq info dict (empty if no prereqs or already installed).
+    ///
+    /// Forward reference: egl_export is defined in section 6 (core.py:1885+).
+    /// The lead must add a stub for it.
+    pub fn install_game(&mut self, installed_game: &mut InstalledGame) -> Result<Value> {
+        if self.egl_sync_enabled() && !installed_game.is_dlc && installed_game.platform.starts_with("Win") {
+            if installed_game.egl_guid.is_empty() {
+                installed_game.egl_guid = Uuid::new_v4().to_string().replace('-', "").to_uppercase();
+            }
+            let prereq = self._install_game(installed_game)?;
+            // Forward reference: egl_export is section 6
+            self.egl_export(&installed_game.app_name);
+            return Ok(prereq);
+        } else {
+            return self._install_game(installed_game);
+        }
+    }
+
+    /// Port of Python _install_game (core.py:1834-1841).
+    ///
+    /// Saves game metadata and info to mark it installed. Returns the prereq
+    /// info if prereqs are not yet installed, otherwise an empty dict.
+    fn _install_game(&mut self, installed_game: &InstalledGame) -> Result<Value> {
+        self.lgd.set_installed_game(&installed_game.app_name, installed_game)?;
+        if let Some(ref prereq_info) = installed_game.prereq_info {
+            let installed = prereq_info
+                .get("installed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !installed {
+                return Ok(prereq_info.clone());
+            }
+        }
+        Ok(Value::Object(Map::new()))
+    }
+
+    /// Port of Python uninstall_game (core.py:1843-1864).
+    ///
+    /// Uninstalls a game, optionally deleting files and the root directory.
+    ///
+    /// Forward reference: egl_uninstall is defined in section 6 (core.py:1885+).
+    /// The lead must add a stub for it.
+    pub fn uninstall_game(
+        &mut self,
+        installed_game: &InstalledGame,
+        delete_files: bool,
+        delete_root_directory: bool,
+    ) -> Result<()> {
+        if !installed_game.egl_guid.is_empty() {
+            // Forward reference: egl_uninstall is section 6
+            self.egl_uninstall(installed_game, delete_files);
+        }
+
+        if delete_files {
+            // DO NOT attempt to delete /Applications or ~/Applications on macOS.
+            let mut delete_root = delete_root_directory;
+            if installed_game.platform == "Mac"
+                && installed_game.install_path.ends_with("/Applications")
+            {
+                delete_root = false;
+            }
+
+            let (manifest_bytes, _) = self.get_installed_manifest(&installed_game.app_name)?;
+            if let Some(bytes) = manifest_bytes {
+                match Self::load_manifest(&bytes) {
+                    Ok(manifest) => {
+                        let filelist: Vec<String> = manifest
+                            .file_manifest_list
+                            .elements
+                            .iter()
+                            .filter(|fm| {
+                                fm.install_tags.is_empty()
+                                    || fm.install_tags.iter().any(|t| installed_game.install_tags.contains(t))
+                            })
+                            .map(|fm| fm.filename.clone())
+                            .collect();
+                        if !delete_filelist(
+                            &installed_game.install_path,
+                            &filelist,
+                            delete_root,
+                            true, // silent
+                            installed_game.platform.starts_with("Win"),
+                        ) {
+                            error!(
+                                "Deleting {:?} failed, please remove manually.",
+                                installed_game.install_path
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        error!(
+                            "Deleting failed with {:?}, please remove {:?} manually.",
+                            e, installed_game.install_path
+                        );
+                    }
+                }
+            }
+        }
+
+        self.lgd.remove_installed_game(&installed_game.app_name)?;
+        Ok(())
+    }
+
+    /// Port of Python uninstall_tag (core.py:1866-1883).
+    ///
+    /// Removes files associated with a specific install tag that are no
+    /// longer needed by any remaining tag.
+    pub fn uninstall_tag(&mut self, installed_game: &InstalledGame) -> Result<()> {
+        let (manifest_bytes, _) = self.get_installed_manifest(&installed_game.app_name)?;
+        let manifest = manifest_bytes
+            .map(|b| Self::load_manifest(&b))
+            .transpose()?;
+        let Some(manifest) = manifest else {
+            return Ok(());
+        };
+
+        let mut tags = installed_game.install_tags.clone();
+        // Python: if '' not in tags: tags.append('')
+        if !tags.iter().any(|t| t.is_empty()) {
+            tags.push(String::new());
+        }
+
+        // Create list of files that are now no longer needed *and* actually exist on disk
+        let filelist: Vec<String> = manifest
+            .file_manifest_list
+            .elements
+            .iter()
+            .filter(|fm| {
+                // File is no longer needed if none of the tags match
+                let still_needed = tags.iter().any(|fit| {
+                    if fit.is_empty() {
+                        // Empty tag matches files with no install_tags
+                        fm.install_tags.is_empty()
+                    } else {
+                        fm.install_tags.contains(fit)
+                    }
+                });
+                !still_needed
+                    && Path::new(&installed_game.install_path)
+                        .join(&fm.filename)
+                        .exists()
+            })
+            .map(|fm| fm.filename.clone())
+            .collect();
+
+        if !delete_filelist(
+            &installed_game.install_path,
+            &filelist,
+            false, // delete_root_directory
+            true,  // silent
+            installed_game.platform.starts_with("Win"),
+        ) {
+            warn!("Deleting some deselected files failed, please check/remove manually.");
+        }
+
+        Ok(())
+    }
+}
+
+// ---- Section 5 private helpers (free functions, S1 convention) -------
+
+/// Normalize a path string (remove . and .. components, collapse separators).
+/// Mirrors Python os.path.normpath.
+fn normalize_path(path: &str) -> String {
+    let p = Path::new(path);
+    p.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<String>>()
+        .join(std::path::MAIN_SEPARATOR_STR)
+}
+
+/// Check if a path is writable by the current user.
+/// Mirrors Python os.access(path, os.W_OK).
+fn is_writeable(path: &str) -> bool {
+    let p = Path::new(path);
+    // If the path exists, check its metadata
+    if let Ok(metadata) = std::fs::metadata(p) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode();
+            return mode & 0o200 != 0; // owner write bit
+        }
+        #[cfg(windows)]
+        {
+            // On Windows, try to create a temporary file in the directory
+            let parent = p.parent().unwrap_or(p);
+            let temp_name = format!(".write_test_{}", std::process::id());
+            let temp_path = parent.join(temp_name);
+            match std::fs::write(&temp_path, b"") {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            true // assume writable on unknown platforms
+        }
+    } else {
+        // Path doesn't exist; check if parent is writable
+        if let Some(parent) = p.parent() {
+            return is_writeable(&parent.to_string_lossy());
+        }
+        false
+    }
+}
+
+/// Expand a leading ~ to the user's home directory.
+/// Mirrors Python os.path.expanduser.
+fn expanduser(path: &str) -> PathBuf {
+    if path.starts_with("~/") || path == "~" {
+        let home = if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home)
+        } else if let Some(profile) = std::env::var_os("USERPROFILE") {
+            PathBuf::from(profile)
+        } else {
+            PathBuf::new()
+        };
+        if path == "~" {
+            home
+        } else {
+            home.join(&path[2..])
+        }
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+/// Get the free disk space in bytes for the filesystem containing path.
+/// Mirrors Python shutil.disk_usage(path).free.
+#[cfg(unix)]
+fn get_disk_free_space(path: &str) -> Result<i64> {
+    #[repr(C)]
+    struct StatVfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        _rest: [u64; 6],
+    }
+
+    unsafe extern "C" {
+        fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> i32;
+    }
+
+    let c_path = std::ffi::CString::new(path)
+        .map_err(|e| anyhow!("invalid path: {}", e))?;
+    let mut buf = std::mem::zeroed::<StatVfs>();
+    let rc = unsafe { statvfs(c_path.as_ptr(), &mut buf) };
+    if rc != 0 {
+        return Err(anyhow!("statvfs failed for {}", path));
+    }
+    Ok((buf.f_bavail as i64) * (buf.f_frsize as i64))
+}
+
+#[cfg(windows)]
+fn get_disk_free_space(path: &str) -> Result<i64> {
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut free_avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free_total: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            &mut total,
+            &mut free_total,
+        )
+    };
+    if ok == 0 {
+        return Err(anyhow!("GetDiskFreeSpaceExW failed for {}", path));
+    }
+    Ok(free_avail as i64)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn get_disk_free_space(_path: &str) -> Result<i64> {
+    // Fallback: assume 0 (will cause disk space check to fail)
+    Ok(0)
+}
