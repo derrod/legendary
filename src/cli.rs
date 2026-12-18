@@ -893,10 +893,11 @@ impl LegendaryCLI {
                 let lutris_wine_pfx = expanduser("~/Games/epic-games-store");
                 if lutris_wine_pfx.exists() {
                     info!("Found Lutris EGL WINE prefix at {:?}", lutris_wine_pfx);
-                    // cli.py:122: get_boolean_choice has no default in Python;
-                    // empty input is falsy there, false is the closest mapping.
+                    // cli.py:122: Python relies on get_boolean_choice's default=True
+                    // (utils/cli.py:1) — empty input means yes there; matched here.
+                    // (Lead audit r35: S2 originally passed false — fidelity fix.)
                     if self.yes
-                        || get_boolean_choice("Do you want to use the Lutris install?", false)
+                        || get_boolean_choice("Do you want to use the Lutris install?", true)
                             .unwrap_or(false)
                     {
                         egl_wine_pfx = Some(lutris_wine_pfx);
