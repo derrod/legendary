@@ -5374,23 +5374,564 @@ impl LegendaryCLI {
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 7 (alias).
-    pub fn alias(&mut self, _args: &AliasArgs) -> Result<()> {
+    /// Port of the alias handler (cli.py:1982-2044).
+    ///
+    /// Deviations:
+    /// - The add/rename/remove actions require their positionals; a missing
+    ///   one is reported as an error (Python would store or look up an option
+    ///   named None, since optionxform is str).
+    /// - cli.py:1997 and cli.py:2005 print the wrong variable (the resolved
+    ///   app name / args.alias instead of the old alias); preserved verbatim.
+    /// - The ini config backend (models/config.rs) lowercases section and key
+    ///   names, so user-defined alias keys are stored and listed lowercased
+    ///   (Python preserves the typed case); lookups remain case-insensitive.
+    /// - cli.py:2043 iterates the config section in file order; the ini
+    ///   backend is a HashMap, so the full listing is sorted by alias name.
+    /// - get_game(app_name) defaults to platform Windows in Python; passed
+    ///   explicitly. Config persistence happens in core.exit (cli.py:3254),
+    ///   not in the handler, matching Python.
+    pub fn alias(&mut self, args: &AliasArgs) -> Result<()> {
+        match args.action {
+            // cli.py:1983-1991
+            AliasAction::Add => {
+                let (Some(app_or_alias), Some(new_alias)) =
+                    (args.app_or_alias.as_deref(), args.alias.as_deref())
+                else {
+                    error!("Invalid arguments: add requires an app name and a new alias");
+                    return Ok(());
+                };
+                let app_name = self.resolve_aliases(app_or_alias);
+                let game = self.core.get_game(&app_name, false, Some("Windows"))?;
+                let Some(game) = game else {
+                    error!("Invalid app name: {:?}", app_name);
+                    return Ok(());
+                };
+                self.core
+                    .lgd
+                    .config
+                    .set("Legendary.aliases", new_alias, Some(app_name.as_str()));
+                info!(
+                    "Added alias {:?} to {:?} (Title: {:?})",
+                    new_alias, app_name, game.app_title
+                );
+            }
+            // cli.py:1992-2001
+            AliasAction::Rename => {
+                let (Some(old_alias), Some(new_alias)) =
+                    (args.app_or_alias.as_deref(), args.alias.as_deref())
+                else {
+                    error!("Invalid arguments: rename requires an old alias and a new alias");
+                    return Ok(());
+                };
+                let app_name = self.core.lgd.config.get("Legendary.aliases", old_alias);
+                if app_name.as_deref().map_or(true, |value| value.is_empty()) {
+                    // cli.py:1997 prints app_name (None/empty), not old_alias.
+                    let shown = app_name.as_deref().unwrap_or("None");
+                    error!("Invalid old alias: {:?}", shown);
+                    return Ok(());
+                }
+                let app_name = app_name.unwrap_or_default();
+                self.core.lgd.config.set("Legendary.aliases", new_alias, Some(app_name.as_str()));
+                self.core.lgd.config.remove_option("Legendary.aliases", old_alias);
+                info!("Renamed alias {:?} to {:?}", old_alias, new_alias);
+            }
+            // cli.py:2002-2008
+            AliasAction::Remove => {
+                let Some(alias) = args.app_or_alias.as_deref() else {
+                    error!("Invalid arguments: remove requires an alias");
+                    return Ok(());
+                };
+                // cli.py:2004: the ini backend stores keys lowercased.
+                let has_option = self
+                    .core
+                    .lgd
+                    .config
+                    .ini
+                    .get_map_ref()
+                    .get("legendary.aliases")
+                    .map_or(false, |section| section.contains_key(&alias.to_lowercase()));
+                if !has_option {
+                    // cli.py:2005 prints args.alias (usually None), not the alias.
+                    let shown = args.alias.as_deref().unwrap_or("None");
+                    error!("Alias does not exist: {:?}", shown);
+                    return Ok(());
+                }
+                self.core.lgd.config.remove_option("Legendary.aliases", alias);
+                info!("Removed alias {:?}", alias);
+            }
+            // cli.py:2009-2044
+            AliasAction::List => {
+                if let Some(app_or_alias) = args.app_or_alias.as_deref() {
+                    // cli.py:2011-2016
+                    self.core.update_aliases(true);
+                    let app_name = self.resolve_aliases(app_or_alias);
+                    let game = self.core.get_game(&app_name, false, Some("Windows"))?;
+                    let Some(game) = game else {
+                        error!("Invalid app name: {:?}", app_name);
+                        return Ok(());
+                    };
+                    println!("\nAliases for {:?} ({}):", game.app_title, app_name);
+                    // cli.py:2019-2027: user-defined aliases
+                    let map = self.core.lgd.config.ini.get_map_ref();
+                    if map.contains_key("legendary.aliases") {
+                        let mut aliases: Vec<String> = map
+                            .get("legendary.aliases")
+                            .map(|section| {
+                                section
+                                    .iter()
+                                    .filter(|(_, value)| {
+                                        value.as_deref() == Some(game.app_name.as_str())
+                                    })
+                                    .map(|(key, _)| key.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        aliases.sort();
+                        if !aliases.is_empty() {
+                            println!("- User-defined aliases:");
+                            for alias in &aliases {
+                                println!("  + {}", alias);
+                            }
+                        } else {
+                            println!("- User-defined aliases: (None)");
+                        }
+                    }
+                    // cli.py:2029-2036: automatically generated aliases
+                    let mut aliases: Vec<String> = self
+                        .core
+                        .lgd
+                        .aliases
+                        .iter()
+                        .filter(|(_, value)| value.as_str() == game.app_name.as_str())
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    aliases.sort();
+                    if !aliases.is_empty() {
+                        println!("- Automatic aliases:");
+                        for alias in &aliases {
+                            println!("  + {}", alias);
+                        }
+                    } else {
+                        println!("- Automatic aliases: (None)");
+                    }
+                } else {
+                    // cli.py:2038-2044
+                    let map = self.core.lgd.config.ini.get_map_ref();
+                    if !map.contains_key("legendary.aliases") {
+                        error!("No aliases in config!");
+                        return Ok(());
+                    }
+                    println!("User-defined aliases:");
+                    let mut entries: Vec<(String, String)> = map
+                        .get("legendary.aliases")
+                        .map(|section| {
+                            section
+                                .iter()
+                                .map(|(key, value)| {
+                                    (
+                                        key.clone(),
+                                        value.clone().unwrap_or_else(|| "None".to_string()),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    entries.sort();
+                    for (alias, app_name) in &entries {
+                        println!(" - {} => {}", alias, app_name);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 7 (cleanup).
-    pub fn cleanup(&mut self, _args: &CleanupArgs) -> Result<()> {
+    /// Port of the cleanup handler (cli.py:2046-2065).
+    ///
+    /// Deviations: the freed-space computation uses saturating subtraction
+    /// (Python would raise on the underflow that cannot normally occur).
+    pub fn cleanup(&mut self, args: &CleanupArgs) -> Result<()> {
+        // cli.py:2047
+        let before = self.core.lgd.get_dir_size();
+
+        // cli.py:2048-2053: keep metadata for installed games only
+        debug!("Removing app metadata...");
+        let mut app_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for platform in self.core.get_installed_platforms() {
+            for asset in self.core.get_assets(false, Some(platform.as_str()))? {
+                app_names.insert(asset.app_name);
+            }
+        }
+        let app_names: Vec<String> = app_names.into_iter().collect();
+        self.core.lgd.clean_metadata(&app_names)?;
+
+        // cli.py:2055-2059: keep manifests used by installed games (incl. DLC)
+        if !args.keep_manifests {
+            debug!("Removing manifests...");
+            let mut installed: Vec<(String, String, String)> = self
+                .core
+                .get_installed_list(false)
+                .iter()
+                .map(|ig| (ig.app_name.clone(), ig.version.clone(), ig.platform.clone()))
+                .collect();
+            installed.extend(
+                self.core
+                    .get_installed_dlc_list()
+                    .iter()
+                    .map(|ig| (ig.app_name.clone(), ig.version.clone(), ig.platform.clone())),
+            );
+            self.core.lgd.clean_manifests(&installed)?;
+        }
+
+        // cli.py:2061-2062
+        debug!("Removing tmp data");
+        self.core.lgd.clean_tmp_data()?;
+
+        // cli.py:2064-2065
+        let after = self.core.lgd.get_dir_size();
+        let removed_mib = before.saturating_sub(after) as f64 / 1024.0 / 1024.0;
+        info!("Cleanup complete! Removed {:.2} MiB.", removed_mib);
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 7 (activate).
-    pub fn activate(&mut self, _args: &ActivateArgs) -> Result<()> {
+    /// Port of the activate handler (cli.py:2067-2216).
+    ///
+    /// Deviations:
+    /// - Python strict dict access on API responses degrades here: external
+    ///   auth entries missing type/externalAuthId are skipped (a missing
+    ///   externalAuthId claims with an empty id), a missing uplay-codes
+    ///   payload is a hard error, and malformed DLC entries degrade to
+    ///   unknown app names, empty titles, or skipped items (Python would
+    ///   raise KeyError/TypeError).
+    /// - cli.py:2126 sorts a copy for display only; the claim loop keeps
+    ///   the original order (preserved).
+    /// - cli.py:2208 compares game == last_game (dataclass equality); the
+    ///   port compares positions, equivalent for distinct games.
+    /// - Python os.name != nt becomes the compile-time cfg!(windows) check
+    ///   (cli.rs precedent).
+    /// - get_boolean_choice defaults to true in Python (utils/cli.py:1);
+    ///   empty input means yes and the Y/n prompt is preserved. Prompt io
+    ///   errors are treated as a no (unwrap_or), per the cli.rs precedent.
+    /// - Python exceptions from the claim/redeem calls abort the remaining
+    ///   calls and log once (try/except/else); the port mirrors this with
+    ///   a failure flag.
+    pub fn activate(&mut self, args: &ActivateArgs) -> Result<()> {
+        // cli.py:2068-2070: login failure logs and returns (no exit).
+        if !self.core.login(false)? {
+            error!("Login failed!");
+            return Ok(());
+        }
+
+        if args.uplay {
+            // cli.py:2072-2168: Uplay/Ubisoft Connect activation
+            let mut ubi_account_id = String::new();
+            let mut found_account = false;
+            // cli.py:2074-2085: find the linked Ubisoft account; a missing
+            // type/externalAuthId degrades to a skip instead of KeyError.
+            if let Some(ext_auths) = self.core.egs.get_external_auths()?.as_array() {
+                for ext_auth in ext_auths {
+                    if ext_auth.get("type").and_then(Value::as_str) != Some("ubisoft") {
+                        continue;
+                    }
+                    ubi_account_id = ext_auth
+                        .get("externalAuthId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    found_account = true;
+                    break;
+                }
+            }
+            if !found_account {
+                error!("No linked ubisoft account found! Link your accounts via your browser and try again.");
+                // cli.py:2082-2084
+                let _ = open::that("https://www.epicgames.com/id/link/ubisoft");
+                println!("If the web page did not open automatically, please manually open the following URL: https://www.epicgames.com/id/link/ubisoft");
+                return Ok(());
+            }
+
+            // cli.py:2087-2089: the already-redeemed game ids
+            let uplay_keys = self.core.egs.store_get_uplay_codes()?;
+            let key_list = uplay_keys
+                .get("data")
+                .and_then(|data| data.get("PartnerIntegration"))
+                .and_then(|partner| partner.get("accountUplayCodes"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    anyhow!("uplay codes response has no data.PartnerIntegration.accountUplayCodes")
+                })?;
+            let redeemed: std::collections::HashSet<String> = key_list
+                .iter()
+                .filter(|key| key.get("redeemedOnUplay").and_then(Value::as_bool).unwrap_or(false))
+                .filter_map(|key| key.get("gameId").and_then(Value::as_str).map(str::to_string))
+                .collect();
+
+            // cli.py:2091-2093: the game list and the owned entitlements
+            let games = self.core.get_game_list(true, Some("Windows"))?;
+            let owned_entitlements: std::collections::HashSet<String> = self
+                .core
+                .lgd
+                .entitlements()
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("entitlementName")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // cli.py:2095-2119: collect the redeemable games
+            let mut uplay_games: Vec<Game> = Vec::new();
+            let mut activated = 0usize;
+            let empty_dlc: Vec<Value> = Vec::new();
+            for game in &games {
+                let dlc_items = game
+                    .metadata
+                    .get("dlcItemList")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&empty_dlc);
+                for dlc_data in dlc_items {
+                    // cli.py:2099-2100: skip DLCs the account does not own
+                    let owned = dlc_data
+                        .get("entitlementName")
+                        .and_then(Value::as_str)
+                        .map_or(false, |name| owned_entitlements.contains(name));
+                    if !owned {
+                        continue;
+                    }
+                    // cli.py:2102-2105: releaseInfo[0].appId, unknown on failure
+                    let app_name = dlc_data
+                        .get("releaseInfo")
+                        .and_then(|release| release.get(0))
+                        .and_then(|info| info.get("appId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    // cli.py:2107: Game(app_name, app_title=dlc_data title, metadata=dlc_data)
+                    let dlc_game = Game {
+                        app_name,
+                        app_title: dlc_data
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        asset_infos: HashMap::new(),
+                        base_urls: Vec::new(),
+                        metadata: dlc_data.clone(),
+                        sidecar: None,
+                        achievements: None,
+                    };
+                    if dlc_game.partner_link_type().as_deref() != Some("ubisoft") {
+                        continue;
+                    }
+                    if dlc_game
+                        .partner_link_id()
+                        .map_or(false, |id| redeemed.contains(&id))
+                    {
+                        continue;
+                    }
+                    uplay_games.push(dlc_game);
+                }
+
+                if game.partner_link_type().as_deref() != Some("ubisoft") {
+                    continue;
+                }
+                if game
+                    .partner_link_id()
+                    .map_or(false, |id| redeemed.contains(&id))
+                {
+                    activated += 1;
+                    continue;
+                }
+                uplay_games.push(game.clone());
+            }
+
+            // cli.py:2121-2123
+            if uplay_games.is_empty() {
+                info!("All of your {} titles have already been activated on your Ubisoft account.", activated);
+                return Ok(());
+            }
+
+            // cli.py:2125-2127: sorted for display only
+            info!("Found {} game(s) to redeem:", uplay_games.len());
+            let mut display_games = uplay_games.clone();
+            display_games.sort_by(|a, b| a.app_title.to_lowercase().cmp(&b.app_title.to_lowercase()));
+            for game in &display_games {
+                info!(" - {}", game.app_title);
+            }
+
+            // cli.py:2129-2133
+            if !self.yes
+                && !get_boolean_choice("Do you want to redeem these games?", true).unwrap_or(false)
+            {
+                info!("Aborting.");
+                return Ok(());
+            }
+
+            // cli.py:2154-2168: claim and redeem (the claim loop keeps the
+            // unsorted order like Python); an API error aborts the remaining
+            // calls and logs once, mirroring the try/except/else.
+            let mut redeem_failed = false;
+            for game in &uplay_games {
+                match self.core.egs.store_claim_uplay_code(
+                    &ubi_account_id,
+                    game.partner_link_id().as_deref().unwrap_or(""),
+                ) {
+                    Ok(result) => {
+                        if result.get("errors").is_some() {
+                            error!("Claiming {:?} failed with: {}", game.app_title, read_service_response(&result));
+                        } else {
+                            let partner_link_id = game.partner_link_id().unwrap_or_else(|| "None".to_string());
+                            debug!("Successfully claimed code for {:?}", partner_link_id);
+                        }
+                    }
+                    Err(e) => {
+                        error!("Failed to redeem Uplay codes: {:?}", e);
+                        redeem_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !redeem_failed {
+                match self.core.egs.store_redeem_uplay_codes(&ubi_account_id) {
+                    Ok(result) => {
+                        if result.get("errors").is_some() {
+                            error!("Redeeming codes (partially) failed with: {}", read_service_response(&result));
+                        }
+                    }
+                    Err(e) => {
+                        error!("Failed to redeem Uplay codes: {:?}", e);
+                        redeem_failed = true;
+                    }
+                }
+            }
+            if !redeem_failed {
+                info!("Redeemed all outstanding Uplay codes.");
+            }
+        } else if args.origin {
+            // cli.py:2169-2216: Origin/EA App activation
+            let (na_games, _dlc_map) = self.core.get_non_asset_library_items(false, true)?;
+            let origin_games: Vec<Game> = na_games
+                .into_iter()
+                .filter(|game| game.is_origin_game())
+                .collect();
+
+            // cli.py:2173-2175
+            if origin_games.is_empty() {
+                info!("No redeemable games found.");
+                return Ok(());
+            }
+
+            // cli.py:2177-2184
+            info!("Found {} game(s) to redeem:", origin_games.len());
+            for game in &origin_games {
+                info!(" - {}", game.app_title);
+            }
+            info!("Note: Legendary does not know which of these have already been activated. Proceeding will result in it attempting to activate all of them.");
+            info!("If Origin asks you to install the title rather than to activate, it has already been activated, and the dialog can be dismissed.");
+
+            // cli.py:2186-2192: non-Windows systems only print the launch commands
+            if !cfg!(windows) {
+                info!("On non-Windows systems the automatic portion of this process does not work yet, please use the launch commands listed below together with --wine/--wine-prefix to specify the wine binary to use and the prefix where Origin is installed.");
+                for (idx, game) in origin_games.iter().enumerate() {
+                    info!("{}. legendary launch --origin {}", idx + 1, game.app_name);
+                }
+                return Ok(());
+            }
+
+            // cli.py:2194-2199
+            info!("After one title has been processed, hit enter to proceed with the next one.");
+            if !get_boolean_choice("Do you want to redeem these games?", true).unwrap_or(false) {
+                info!("Aborting...");
+                return Ok(());
+            }
+
+            // cli.py:2201-2214: open the Origin URI for each title; the last
+            // game breaks instead of prompting (position compare, see docs).
+            let last_index = origin_games.len() - 1;
+            for (idx, game) in origin_games.iter().enumerate() {
+                let origin_uri = self.core.get_origin_uri(&game.app_name, false)?;
+                info!("Opening Origin to activate {:?}", game.app_title);
+                debug!("Opening Origin URI: {}", origin_uri);
+                // cli.py:2206: webbrowser.open
+                let _ = open::that(&origin_uri);
+                if idx == last_index {
+                    break;
+                }
+                if !get_boolean_choice("Do you want to proceed with the next title?", true)
+                    .unwrap_or(false)
+                {
+                    info!("User requested abort.");
+                    return Ok(());
+                }
+            }
+
+            // cli.py:2216
+            info!("Origin activation process completed.");
+        }
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 7 (get-token).
-    pub fn get_token(&mut self, _args: &GetTokenArgs) -> Result<()> {
+    /// Port of the get_token handler (cli.py:2218-2239).
+    ///
+    /// Deviations:
+    /// - Python reads the bearer fields from egs.user; EPCAPI.user is private
+    ///   with no public accessor in this crate (same situation documented in
+    ///   core.rs get_assets), so the fields come from the persisted userdata
+    ///   — the same token-response JSON that start_session stores and
+    ///   resume_session merges into.
+    /// - Missing bearer fields raise a KeyError in Python; here they surface
+    ///   as an anyhow error.
+    /// - --bearer forces JSON output (args.json = True in Python).
+    /// - print_json sorts object keys (serde BTreeMap); Python json.dumps
+    ///   keeps insertion order for the compact form.
+    pub fn get_token(&mut self, args: &GetTokenArgs) -> Result<()> {
+        // cli.py:2219-2221: login failure logs and returns (no exit).
+        if !self.core.login(args.bearer)? {
+            error!("Login failed!");
+            return Ok(());
+        }
+
+        // cli.py:2223-2231
+        let mut json_output = args.json;
+        let token = if args.bearer {
+            json_output = true;
+            let userdata = self
+                .core
+                .lgd
+                .userdata()
+                .ok_or_else(|| anyhow!("userdata is not available"))?;
+            let mut token = serde_json::Map::new();
+            token.insert("token_type".to_string(), Value::String("bearer".to_string()));
+            for key in ["access_token", "expires_in", "expires_at", "account_id"] {
+                let value = userdata
+                    .get(key)
+                    .ok_or_else(|| anyhow!("userdata has no {}", key))?;
+                token.insert(key.to_string(), value.clone());
+            }
+            Value::Object(token)
+        } else {
+            self.core.egs.get_game_token()?
+        };
+
+        // cli.py:2233-2238
+        if json_output {
+            Self::print_json(&token, self.pretty_json);
+            return Ok(());
+        }
+
+        // cli.py:2239
+        let code = token
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("game token response has no code"))?;
+        info!("Exchange code: {}", code);
         Ok(())
     }
 
@@ -5412,6 +5953,55 @@ impl LegendaryCLI {
     /// TEMPORARY STUB - replaced by task-11 section 8 (achievements).
     pub fn achievements(&mut self, _args: &AchievementsArgs) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Port of the read_service_response closure (cli.py:2135-2152): extract the
+/// upstream error messages from a store API error response; used by the
+/// activate handler claim/redeem error messages.
+///
+/// Deviations:
+/// - Python parses error[serviceResponse] as JSON and reads its
+///   errorMessage, falling back to error[message] on any failure and
+///   logging the exception repr; here a parse failure logs a static message
+///   and a missing error message degrades to an empty string (Python would
+///   raise KeyError).
+/// - A non-string errorMessage is carried as its JSON text form.
+/// - Multiple messages render as a single-quoted list like the Python list
+///   repr; quotes inside messages are not escaped.
+fn read_service_response(response: &Value) -> String {
+    let mut error_msgs: Vec<String> = Vec::new();
+    if let Some(errors) = response.get("errors").and_then(Value::as_array) {
+        for error in errors {
+            let parsed = error
+                .get("serviceResponse")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|srv_resp| srv_resp.get("errorMessage").cloned());
+            match parsed {
+                Some(Value::String(text)) => error_msgs.push(text),
+                Some(other) => error_msgs.push(other.to_string()),
+                None => {
+                    debug!("Reading upstream error message failed");
+                    error_msgs.push(
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    if error_msgs.len() > 1 {
+        let quoted: Vec<String> = error_msgs.iter().map(|msg| format!("'{}'", msg)).collect();
+        format!("[{}]", quoted.join(", "))
+    } else if let Some(msg) = error_msgs.first() {
+        msg.clone()
+    } else {
+        "Unknown error (API error message missing)".to_string()
     }
 }
 
