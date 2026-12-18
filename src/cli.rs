@@ -43,8 +43,9 @@ use std::path::{Path, PathBuf};
 
 use crate::core::LegendaryCore;
 use crate::lfs::crossover::mac_is_valid_bottle;
-use crate::lfs::wine_helpers::{get_shell_folders, read_registry};
-use crate::models::game::{Game, InstalledGame, SaveGameFile, SaveGameStatus};
+use crate::lfs::utils::validate_files;
+use crate::lfs::wine_helpers::{case_insensitive_file_search, get_shell_folders, read_registry};
+use crate::models::game::{Game, InstalledGame, SaveGameFile, SaveGameStatus, VerifyResult};
 use crate::models::json_manifest::JSONManifest;
 use crate::models::manifest::Manifest;
 use crate::utils::cli::{get_boolean_choice, strtobool};
@@ -1210,7 +1211,7 @@ fn run() -> Result<()> {
         Some(CliCommand::DownloadSaves(args)) => cli_app.download_saves(args)?,
         Some(CliCommand::SyncSaves(args)) => cli_app.sync_saves(args)?,
         Some(CliCommand::CleanSaves(args)) => cli_app.clean_saves(args)?,
-        Some(CliCommand::Verify(args)) => cli_app.verify_game(args)?,
+        Some(CliCommand::Verify(args)) => cli_app.verify_game(args, true, false, false)?,
         Some(CliCommand::Import(args)) => cli_app.import_game(args)?,
         Some(CliCommand::EglSync(args)) => cli_app.egs_sync(args)?,
         Some(CliCommand::Status(args)) => cli_app.status(args)?,
@@ -2772,11 +2773,12 @@ impl LegendaryCLI {
     ///   raises KeyError/IndexError in Python; here it is error + exit(1).
     /// - cli.py:1031 dereferences old_igame without a None check
     ///   (AttributeError in Python); guarded here.
-    /// - verify_game is still a section-5 stub: the repair-mode verify call
-    ///   cannot pass print_command/repair_mode/repair_online (cli.py:933)
-    ///   yet; section 5 must restore those semantics. Any verify error is
-    ///   mapped to the cli.py:935 missing-manifest message (Python catches
-    ///   only ValueError).
+    /// - verify_game (section 5) now takes print_command/repair_mode/
+    ///   repair_online parameters and the call below passes the cli.py:933
+    ///   values (print_command=false, repair_mode=true, repair_online=
+    ///   args.repair_and_update). Any verify error is mapped to the
+    ///   cli.py:935 missing-manifest message (Python catches only
+    ///   ValueError).
     /// - dlm.logging_queue (cli.py:1083) has no counterpart (see
     ///   setup_threaded_logging); DLManager logs through the DLM target.
     /// - Python never consumes the status queue (cli.py:989 todo). It is
@@ -2946,12 +2948,16 @@ impl LegendaryCLI {
                 }
 
                 // cli.py:932-938: Python passes print_command=False,
-                // repair_mode=True and repair_online=args.repair_and_update;
-                // the section-5 verify_game stub only accepts VerifyArgs.
+                // repair_mode=True and repair_online=args.repair_and_update
+                // (section 5 extended the verify_game signature to carry
+                // these; see the verify_game doc comment).
                 let verify_args = VerifyArgs {
                     app_name: game.app_name.clone(),
                 };
-                if self.verify_game(&verify_args).is_err() {
+                if self
+                    .verify_game(&verify_args, false, true, args.repair_and_update)
+                    .is_err()
+                {
                     error!("To repair a game with a missing manifest you must run the command with {:?}. However this will redownload any file that does not match the current hash in its entirety.", "--repair-and-update");
                     return Ok(());
                 }
@@ -3449,18 +3455,618 @@ impl LegendaryCLI {
         None
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 5 (uninstall).
-    pub fn uninstall_game(&mut self, _args: &UninstallArgs) -> Result<()> {
+    /// Port of Python uninstall_game (cli.py:1187-1222).
+    ///
+    /// Deviations:
+    /// - exit(0) stays std::process::exit (module docs).
+    /// - Python os.name == 'nt' becomes the compile-time cfg!(windows)
+    ///   check (the binary is built per platform, matching core.rs usage).
+    /// - Python wraps the removal in try/except; here the DLC loop and the
+    ///   main removal thread a Result and log the same warning on the first
+    ///   failure, skipping the remaining steps (as the Python exception
+    ///   would jump over them).
+    /// - get_boolean_choice io errors are treated as a no (unwrap_or).
+    pub fn uninstall_game(&mut self, args: &UninstallArgs) -> Result<()> {
+        // cli.py:1188-1191: logger.fatal maps to error! (module docs).
+        if !self.core.lgd.lock_installed() {
+            error!("Failed to acquire installed data lock, only one instance of Legendary may install/import/move applications at a time.");
+            return Ok(());
+        }
+
+        // cli.py:1193
+        let app_name = self.resolve_aliases(&args.app_name);
+
+        // cli.py:1194-1197
+        let Some(igame) = self.core.get_installed_game(&app_name, false) else {
+            error!("Game {} not installed, cannot uninstall!", app_name);
+            std::process::exit(0);
+        };
+
+        // cli.py:1199-1202: args.yes mirrors the global -y flag (module docs).
+        if !self.yes {
+            let prompt = format!("Do you wish to uninstall {:?}?", igame.title);
+            if !get_boolean_choice(&prompt, false).unwrap_or(false) {
+                println!("Aborting...");
+                std::process::exit(0);
+            }
+        }
+
+        // cli.py:1204-1205
+        if cfg!(windows) && !args.skip_uninstaller && igame.uninstaller.is_some() {
+            self.handle_uninstaller(&igame, self.yes);
+        }
+
+        // cli.py:1207-1221: removal guarded by try/except (warning on fail).
+        let mut removal: Result<()> = Ok(());
+        if !igame.is_dlc {
+            // Remove DLC first so directory is empty when game uninstall runs
+            match self.core.get_dlc_for_game(&igame.app_name, Some("Windows")) {
+                Ok(dlcs) => {
+                    for dlc in &dlcs {
+                        if let Some(idlc) = self.core.get_installed_game(&dlc.app_name, false) {
+                            info!("Uninstalling DLC {:?}...", dlc.app_name);
+                            // cli.py:1214 passes only delete_files; the
+                            // delete_root_directory default (False) is
+                            // spelled out for the port 3-arg signature.
+                            if let Err(e) = self.core.uninstall_game(&idlc, !args.keep_files, false) {
+                                removal = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => removal = Err(e),
+            }
+        }
+
+        if removal.is_ok() {
+            // cli.py:1216-1218
+            info!("Removing {:?} from {:?}...", igame.title, igame.install_path);
+            if let Err(e) = self.core.uninstall_game(&igame, !args.keep_files, !igame.is_dlc) {
+                removal = Err(e);
+            }
+        }
+
+        match removal {
+            Ok(()) => info!("Game has been uninstalled."),
+            Err(e) => warn!(
+                "Removing game failed: {:?}, please remove {} manually.",
+                e, igame.install_path
+            ),
+        }
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 5 (verify / verify-game).
-    pub fn verify_game(&mut self, _args: &VerifyArgs) -> Result<()> {
+    /// Port of Python _handle_uninstaller (cli.py:1223-1239).
+    ///
+    /// Shows the uninstaller the game provides and, when confirmed (or -y),
+    /// runs it from the game directory and waits for it to finish.
+    ///
+    /// Deviations:
+    /// - Python Popen([...], cwd=work_dir, shell=True) has shell quirks (on
+    ///   Windows the list is flattened through cmd.exe); the port runs the
+    ///   uninstaller executable directly without a shell, passing string
+    ///   args as one argument and array args as multiple arguments.
+    /// - Python prints the raw uninstaller["args"] value (list repr for
+    ///   arrays); strings print verbatim here, other JSON prints as JSON.
+    /// - Missing path/args keys raise KeyError in Python; here they default
+    ///   to empty strings and a failed process spawn is logged.
+    fn handle_uninstaller(&mut self, igame: &InstalledGame, yes: bool) {
+        let Some(uninstaller) = &igame.uninstaller else {
+            return;
+        };
+        let path = uninstaller.get("path").and_then(Value::as_str).unwrap_or("");
+        let args_value = uninstaller.get("args");
+
+        println!("\nThis game provides the following uninstaller:");
+        let args_display = match args_value {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        println!("- {} {}\n", path, args_display);
+
+        let run = yes || get_boolean_choice("Do you wish to run the uninstaller?", true).unwrap_or(false);
+        if !run {
+            return;
+        }
+
+        info!("Running uninstaller...");
+        // cli.py:1231-1233: os.path.split + join (joining an absolute
+        // component replaces the prefix in both Python and Rust).
+        let path_obj = Path::new(path);
+        let req_path = path_obj.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let req_exec = path_obj.file_name().map(|f| f.to_os_string()).unwrap_or_default();
+        let work_dir = Path::new(&igame.install_path).join(&req_path);
+        let fullpath = work_dir.join(&req_exec);
+
+        let mut command = std::process::Command::new(&fullpath);
+        match args_value {
+            Some(Value::String(s)) => {
+                command.arg(s);
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        command.arg(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        command.current_dir(&work_dir);
+
+        // cli.py:1235-1238: Popen + wait; spawn/wait errors are logged.
+        if let Err(e) = command.status() {
+            error!("Failed to run uninstaller: {:?}", e);
+        }
+    }
+
+    /// Port of Python verify_game (cli.py:1240-1347).
+    ///
+    /// Signature note (repair-flow reconciliation): Python verify_game takes
+    /// print_command=True, repair_mode=False and repair_online=False keyword
+    /// arguments (cli.py:1240), and the install/repair flow (cli.py:933)
+    /// calls it with print_command=False, repair_mode=True and
+    /// repair_online=args.repair_and_update. Rather than hiding those values
+    /// in VerifyArgs (the verify CLI subcommand only carries app_name), they
+    /// are explicit parameters here: the normal dispatch passes (true,
+    /// false, false) and install_game_impl passes (false, true,
+    /// args.repair_and_update).
+    ///
+    /// Deviations:
+    /// - Python get_installed_game could return None after is_installed
+    ///   (never observed); guarded with a graceful return.
+    /// - Python logger.critical maps to error! (the log crate has no
+    ///   critical level; extends the module docs fatal mapping).
+    /// - Python raises ValueError('Local manifest is missing') for the
+    ///   offline repair case; the port returns anyhow! with the same text
+    ///   (install_game_impl maps any Err to the cli.py:935 message).
+    /// - Python get_game returning None for the online repair path crashes
+    ///   in get_cdn_manifest; the port propagates an error instead.
+    /// - LegendaryCore::load_manifest is private in this port, so the
+    ///   leading-byte JSON/binary dispatch (core.rs:3925-3931) is repeated
+    ///   here with the public model readers.
+    /// - A zero total_size would raise ZeroDivisionError in Python; the
+    ///   percentage stays 0.0 here.
+    pub fn verify_game(
+        &mut self,
+        args: &VerifyArgs,
+        print_command: bool,
+        repair_mode: bool,
+        repair_online: bool,
+    ) -> Result<()> {
+        // cli.py:1241
+        let app_name = self.resolve_aliases(&args.app_name);
+
+        // cli.py:1242-1244
+        if !self.core.is_installed(&app_name) {
+            error!("Game {:?} is not installed", app_name);
+            return Ok(());
+        }
+
+        // cli.py:1246-1252
+        info!("Loading installed manifest for {:?}", app_name);
+        let Some(igame) = self.core.get_installed_game(&app_name, false) else {
+            // Unreachable in practice: is_installed() just returned true.
+            return Ok(());
+        };
+        if !Path::new(&igame.install_path).exists() {
+            error!(
+                "Install path {:?} does not exist, make sure all necessary mounts are available. If you previously deleted the game folder without uninstalling, run {:?} and reinstall from scratch.",
+                igame.install_path,
+                format!("legendary uninstall -y {}", igame.app_name)
+            );
+            return Ok(());
+        }
+
+        // cli.py:1254-1270: load the local manifest, or refetch/download it
+        // in repair mode.
+        let (manifest_data, _base_urls) = self.core.get_installed_manifest(&app_name)?;
+        let mut manifest_secrets: HashMap<String, String> = HashMap::new();
+        let manifest_data = match manifest_data {
+            Some(data) => data,
+            None if repair_mode && repair_online => {
+                // cli.py:1263-1265
+                warn!("No manifest could be loaded, the file may be missing. Downloading the latest manifest.");
+                let game = self
+                    .core
+                    .get_game(&app_name, false, Some(igame.platform.as_str()))?
+                    .ok_or_else(|| anyhow!("Game {} metadata not found", app_name))?;
+                let (data, _, _, secrets) =
+                    self.core.get_cdn_manifest(&game, igame.platform.as_str(), false)?;
+                manifest_secrets = secrets;
+                data
+            }
+            None if repair_mode => {
+                // cli.py:1259-1261: critical maps to error!; the ValueError
+                // becomes the anyhow error below.
+                error!("No manifest could be loaded, the manifest file may be missing!");
+                return Err(anyhow!("Local manifest is missing"));
+            }
+            None => {
+                // cli.py:1266-1270
+                error!(
+                    "Manifest appears to be missing! To repair, run {:?}, this will however redownload all files that do not match the latest manifest in their entirety.",
+                    format!("legendary repair {} --repair-and-update", app_name)
+                );
+                return Ok(());
+            }
+        };
+
+        // cli.py:1272-1275: parse and decrypt the manifest (the load
+        // dispatch repeats the private core helper, see doc comment).
+        let mut manifest = if manifest_data.first() == Some(&b'{') {
+            JSONManifest::read_all(&manifest_data)?
+        } else {
+            Manifest::read_all(&manifest_data)?
+        };
+        if !manifest.decrypt(&manifest_secrets) {
+            error!("Unable to decrypt the manifest. The key appears to be missing. Please report this on GitHub.");
+            return Ok(());
+        }
+
+        // cli.py:1277-1278: sort by lowercase filename.
+        manifest
+            .file_manifest_list
+            .elements
+            .sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
+
+        // cli.py:1280-1289: build the (filename, hash) list, optionally
+        // filtered by the per-game install_tags config value.
+        let file_list: Vec<(String, String)> =
+            match self.core.lgd.config.get(&app_name, "install_tags") {
+                Some(config_tags) => {
+                    let install_tags: BTreeSet<String> = config_tags
+                        .split(',')
+                        .map(|tag| tag.trim().to_string())
+                        .collect();
+                    manifest
+                        .file_manifest_list
+                        .elements
+                        .iter()
+                        .filter(|f| {
+                            f.install_tags.iter().any(|it| install_tags.contains(it))
+                                || f.install_tags.is_empty()
+                        })
+                        .map(|f| (f.filename.clone(), hex::encode(&f.hash)))
+                        .collect()
+                }
+                None => manifest
+                    .file_manifest_list
+                    .elements
+                    .iter()
+                    .map(|f| (f.filename.clone(), hex::encode(&f.hash)))
+                    .collect(),
+            };
+
+        // cli.py:1291-1296
+        let total = file_list.len();
+        let mut total_size: u64 = 0;
+        for (filename, _) in &file_list {
+            total_size += manifest.file_manifest_list.get_file_by_path(filename)?.file_size;
+        }
+        let mut num = 0u64;
+        let mut processed = 0u64;
+        let mut last_processed = 0u64;
+        let mut speed = 0.0f64;
+        let mut percentage = 0.0f64;
+        let mut last_update = std::time::Instant::now();
+        let mut failed: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        // cli.py:1303: written even when every file matches.
+        let mut repair_file: Vec<String> = Vec::new();
+
+        // cli.py:1302-1316: verification loop with progress output.
+        info!(
+            "Verifying {:?} version {:?}",
+            igame.title, manifest.meta.build_version
+        );
+        let case_insensitive = igame.platform.starts_with("Win");
+        let validator = validate_files(&igame.install_path, &file_list, None, None, case_insensitive)?;
+        for (result, path, result_hash, bytes_read) in validator {
+            processed += bytes_read;
+            percentage = if total_size > 0 {
+                (processed as f64 / total_size as f64) * 100.0
+            } else {
+                0.0
+            };
+            num += 1;
+
+            // cli.py:1310-1313: speed update at most once per second.
+            let delta = last_update.elapsed().as_secs_f64();
+            if delta > 1.0 {
+                speed = (processed - last_processed) as f64 / 1024.0 / 1024.0 / delta;
+                last_processed = processed;
+                last_update = std::time::Instant::now();
+            }
+
+            print!(
+                "Verification progress: {}/{} ({:.1}%) [{:.1} MiB/s]\t\r",
+                num, total, percentage, speed
+            );
+            let _ = io::stdout().flush();
+
+            // cli.py:1318-1330
+            match result {
+                VerifyResult::HashMatch => {
+                    repair_file.push(format!("{}:{}", result_hash, path));
+                }
+                VerifyResult::HashMismatch => {
+                    error!("File does not match hash: {:?}", path);
+                    repair_file.push(format!("{}:{}", result_hash, path));
+                    failed.push(path);
+                }
+                VerifyResult::FileMissing => {
+                    error!("File is missing: {:?}", path);
+                    missing.push(path);
+                }
+                VerifyResult::OtherError => {
+                    error!("Other failure (see log), treating file as missing: {:?}", path);
+                    missing.push(path);
+                }
+            }
+        }
+
+        print!(
+            "Verification progress: {}/{} ({:.1}%) [{:.1} MiB/s]\t\n",
+            num, total, percentage, speed
+        );
+        let _ = io::stdout().flush();
+
+        // cli.py:1334-1339: always write the repair file, even if all match.
+        if !repair_file.is_empty() {
+            let repair_filename = self
+                .core
+                .lgd
+                .get_tmp_path()
+                .join(format!("{}.repair", app_name));
+            std::fs::write(&repair_filename, repair_file.join("\n"))?;
+            debug!("Written repair file to {:?}", repair_filename);
+        }
+
+        // cli.py:1341-1346
+        if missing.is_empty() && failed.is_empty() {
+            info!("Verification finished successfully.");
+        } else {
+            error!(
+                "Verification failed, {} file(s) corrupted, {} file(s) are missing.",
+                failed.len(),
+                missing.len()
+            );
+            if print_command {
+                info!(
+                    "Run {:?} to repair your game installation.",
+                    format!("legendary repair {}", app_name)
+                );
+            }
+        }
+
         Ok(())
     }
 
-    /// TEMPORARY STUB - replaced by task-11 section 5 (import / import-game).
-    pub fn import_game(&mut self, _args: &ImportArgs) -> Result<()> {
+    /// Port of Python import_game (cli.py:1348-1447).
+    ///
+    /// Deviations:
+    /// - Python mutates the argparse namespace (args.app_path, args.app_name)
+    ///   across the recursive DLC import; the port keeps ImportArgs
+    ///   immutable, resolves the absolute path locally and rebuilds an
+    ///   ImportArgs per DLC (mirroring the namespace mutation).
+    /// - Python os.path.abspath is normalized against the cwd; here the path
+    ///   is made absolute by joining the cwd (no dot-segment normalization;
+    ///   the existence check below rejects broken paths anyway).
+    /// - Python os.name != nt becomes the compile-time cfg!(windows) check.
+    /// - Python raises KeyError/IndexError on malformed DLC metadata; here
+    ///   missing appId/title values degrade to empty strings (the base-game
+    ///   is_installed check then fails with the normal error message).
+    /// - args.yes is the global -y flag (module docs), not an ImportArgs
+    ///   field; a DLC prompt io error is treated as a no (unwrap_or).
+    /// - Python computes the found/total ratio before the found == 0 early
+    ///   return, raising ZeroDivisionError for an empty manifest; here the
+    ///   ratio is computed after the early return (unreachable for
+    ///   total == 0) and defaults to 1.0.
+    pub fn import_game(&mut self, args: &ImportArgs) -> Result<()> {
+        // cli.py:1349-1352: logger.fatal maps to error! (module docs).
+        if !self.core.lgd.lock_installed() {
+            error!("Failed to acquire installed data lock, only one instance of Legendary may install/import/move applications at a time.");
+            return Ok(());
+        }
+
+        // cli.py:1354-1356: abspath + alias resolution.
+        let raw_path = Path::new(&args.app_path);
+        let app_path = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(raw_path))
+                .unwrap_or_else(|_| raw_path.to_path_buf())
+        };
+        let app_name = self.resolve_aliases(&args.app_name);
+        let app_path_str = app_path.to_string_lossy().to_string();
+
+        // cli.py:1358-1360
+        if !app_path.exists() {
+            error!("Specified path {:?} does not exist!", app_path_str);
+            return Ok(());
+        }
+
+        // cli.py:1362-1364
+        if self.core.is_installed(&app_name) {
+            error!("Game is already installed!");
+            return Ok(());
+        }
+
+        // cli.py:1366-1368
+        if !self.core.login(false)? {
+            error!("Log in failed!");
+            return Ok(());
+        }
+
+        // cli.py:1370-1374: logger.fatal maps to error! (module docs).
+        let game = match self.core.get_game(&app_name, true, args.platform.as_deref())? {
+            Some(game) => game,
+            None => {
+                error!("Did not find game {:?} on account.", app_name);
+                return Ok(());
+            }
+        };
+        let kind = if game.is_dlc() { "DLC" } else { "Game" };
+
+        // cli.py:1376-1387: DLCs need their base game installed.
+        if game.is_dlc() {
+            let release_info = game
+                .metadata
+                .get("mainGameItem")
+                .and_then(|item| item.get("releaseInfo"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if release_info.is_empty() {
+                error!("Unable to get base game information for DLC, cannot continue.");
+                return Ok(());
+            }
+            let main_game_appname = release_info
+                .first()
+                .and_then(|item| item.get("appId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let main_game_title = game
+                .metadata
+                .get("mainGameItem")
+                .and_then(|item| item.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !self.core.is_installed(&main_game_appname) {
+                error!(
+                    "Import candidate is DLC but base game {:?} (App name: {:?}) is not installed!",
+                    main_game_title, main_game_appname
+                );
+                return Ok(());
+            }
+        }
+
+        // cli.py:1389-1390: core import. Python passes platform=args.platform
+        // (None when unset) and egl_guid defaults to empty; the port requires
+        // concrete strings, so an unset platform resolves to Windows (the
+        // InstalledGame JSON default, game.rs:390).
+        let platform = args.platform.as_deref().unwrap_or("Windows");
+        let (manifest, mut igame) = self.core.import_game(&game, &app_path_str, "", platform)?;
+
+        // cli.py:1391-1393
+        let mut exe_path = app_path.join(manifest.meta.launch_exe.trim_start_matches('/'));
+        if !cfg!(windows) {
+            exe_path = PathBuf::from(case_insensitive_file_search(&exe_path.to_string_lossy()));
+        }
+
+        // cli.py:1394-1398: existence ratio of the manifest files.
+        let total = manifest.file_manifest_list.elements.len();
+        let found = manifest
+            .file_manifest_list
+            .elements
+            .iter()
+            .filter(|f| app_path.join(&f.filename).exists())
+            .count();
+
+        // cli.py:1400-1409
+        if found == 0 {
+            error!(
+                "No files belonging to {} {:?} ({}) found in the specified location, please verify that the path is correct.",
+                kind, game.app_title, game.app_name
+            );
+            if !game.is_dlc() {
+                // Check if the game folder is in the path, suggest alternative.
+                let folder = game
+                    .metadata
+                    .get("customAttributes")
+                    .and_then(|attrs| attrs.get("FolderName"))
+                    .and_then(|folder_item| folder_item.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&game.app_name);
+                if !folder.is_empty() && !app_path_str.contains(folder) {
+                    let new_path = app_path.join(folder);
+                    info!("Did you mean {:?}?", new_path.to_string_lossy());
+                }
+            }
+            return Ok(());
+        }
+        let ratio = if total == 0 { 1.0 } else { found as f64 / total as f64 };
+
+        // cli.py:1411-1414
+        if !game.is_dlc() && !exe_path.exists() && !args.disable_check {
+            error!(
+                "Game executable could not be found at {:?}, please verify that the specified path is correct.",
+                exe_path.to_string_lossy()
+            );
+            return Ok(());
+        }
+
+        // cli.py:1416-1420
+        if ratio < 0.95 {
+            warn!(
+                "Some files are missing from the game installation, install may not match latest Epic Games Store version or might be corrupted."
+            );
+        } else {
+            info!("{} install appears to be complete.", kind);
+        }
+
+        // cli.py:1422
+        self.core.install_game(&mut igame)?;
+
+        // cli.py:1423-1429
+        if igame.needs_verification {
+            info!(
+                "NOTE: The {} installation will have to be verified before it can be updated with legendary.",
+                kind
+            );
+            info!("Run {:?} to do so.", format!("legendary repair {}", app_name));
+        } else {
+            info!(
+                "Installation had Epic Games Launcher metadata for version {:?}, verification will not be required.",
+                igame.version
+            );
+        }
+
+        // cli.py:1431-1444: offer to import the DLCs of this game.
+        if !args.skip_dlcs {
+            let dlcs = self.core.get_dlc_for_game(&game.app_name, Some("Windows"))?;
+            if !dlcs.is_empty() {
+                info!("Found {} items of DLC that could be imported.", dlcs.len());
+                let mut import_dlc = true;
+                if !self.yes && !args.with_dlcs {
+                    if !get_boolean_choice(
+                        "Do you wish to automatically attempt to import all DLCs?",
+                        true,
+                    )
+                    .unwrap_or(false)
+                    {
+                        import_dlc = false;
+                    }
+                }
+
+                if import_dlc {
+                    for dlc in &dlcs {
+                        // cli.py:1443-1444: Python mutates args.app_name and
+                        // re-enters import_game for each DLC.
+                        let dlc_args = ImportArgs {
+                            app_name: dlc.app_name.clone(),
+                            app_path: args.app_path.clone(),
+                            disable_check: args.disable_check,
+                            with_dlcs: args.with_dlcs,
+                            skip_dlcs: args.skip_dlcs,
+                            platform: args.platform.clone(),
+                        };
+                        self.import_game(&dlc_args)?;
+                    }
+                }
+            }
+        }
+
+        // cli.py:1446
+        info!("{} {:?} has been imported.", kind, game.app_title);
+
         Ok(())
     }
 
