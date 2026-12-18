@@ -12,9 +12,12 @@ use crate::lfs::egl::EPCLFS;
 use crate::lfs::lgndry::LGDLFS;
 use crate::lfs::utils::LockedJSONData;
 use crate::models::config::LGDConf;
+use crate::models::game::{Achievements, Game, GameAsset, InstalledGame, Sidecar};
 use crate::utils::egl_crypt::decrypt_epic_data;
 use crate::utils::env::is_windows_mac_or_pyi;
 use crate::utils::game_workarounds::update_workarounds;
+use crate::utils::selective_dl::get_sdl_appname;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,7 +28,7 @@ use reqwest::blocking::Client;
 use reqwest::cookie::CookieStore;
 use reqwest::header::HeaderValue;
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 /// The core orchestrator, port of Python `LegendaryCore`.
 ///
@@ -753,5 +756,1232 @@ impl LegendaryCore {
     /// as Result. Real body sets overlay_update_available + refreshes cache.
     fn check_for_overlay_updates(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// TEMPORARY STUB for core.py:1374 `is_installed` (section 5).
+    /// Real body: `self._is_installed(app_name)`.
+    fn is_installed(&self, _app_name: &str) -> bool {
+        false
+    }
+
+    /// TEMPORARY STUB for core.py:2139 `egl_sync_enabled` (section 6).
+    /// Real body reads the lgd config egl_sync flag.
+    fn egl_sync_enabled(&self) -> bool {
+        false
+    }
+
+    /// TEMPORARY STUB for core.py:2088 `egl_sync` (section 6).
+    /// Python returns None; call sites ignore the result.
+    fn egl_sync(&mut self, _app_name: Option<&str>) {}
+}
+
+// ===================================================================
+// Section 2 (task-10): core.py:331-735 — version/tip info, achievements,
+// SDL data, aliases, assets, game lists, and installed-game queries.
+// Appended below the section-1 content; the temporary section-5 stubs
+// above remain untouched.
+// ===================================================================
+
+impl LegendaryCore {
+    /// Port of Python get_egl_version (core.py:332-333). Python's class
+    /// attribute _egl_version is the instance field egl_version (section 1).
+    pub fn get_egl_version(&self) -> &str {
+        &self.egl_version
+    }
+
+    /// Port of Python get_update_info (core.py:335-336).
+    ///
+    /// Deviation: Python's direct subscript on the cache raises KeyError when
+    /// the data key is missing; mirrored as an anyhow error.
+    pub fn get_update_info(&mut self) -> Result<Option<Value>> {
+        let cached = self.lgd.get_cached_version();
+        let data = cached
+            .get("data")
+            .ok_or_else(|| anyhow!("cached version data has no data key"))?;
+        Ok(data.get("release_info").cloned())
+    }
+
+    /// Port of Python get_game_tip (core.py:338-343): the game wiki tip for
+    /// the current platform from the cached update info.
+    ///
+    /// Deviation: Python looks up sys.platform (core.py:16); see the
+    /// sys_platform helper for the std::env::consts::OS mapping.
+    pub fn get_game_tip(&mut self, app_name: &str) -> Result<Option<Value>> {
+        let cached = self.lgd.get_cached_version();
+        let update_info = cached
+            .get("data")
+            .ok_or_else(|| anyhow!("cached version data has no data key"))?;
+        // core.py:340-341: a falsy (null/empty) cache means no tip
+        if is_falsy_json(update_info) {
+            return Ok(None);
+        }
+        // core.py:343: chained .get calls with {} defaults; any missing link
+        // yields None
+        Ok(update_info
+            .get("game_wiki")
+            .and_then(|wiki| wiki.get(app_name))
+            .and_then(|tips| tips.get(sys_platform()))
+            .cloned())
+    }
+
+    /// Port of Python get_user_achievements (core.py:345-357): fetch and
+    /// cache the player's achievement records for a namespace.
+    ///
+    /// Deviations:
+    /// - The JSON null stored for a namespace without records is mapped to
+    ///   None (Python returns the None object).
+    /// - Python's chained dict subscripts raise KeyError on malformed
+    ///   responses; mirrored as anyhow errors.
+    /// - A non-object cache (AttributeError/TypeError in Python) is reset to
+    ///   an empty object.
+    /// - A cached namespace value that is falsy (including the null written
+    ///   for record-less namespaces) always triggers a refetch, as in Python.
+    pub fn get_user_achievements(&mut self, namespace: &str, update: bool) -> Result<Option<Value>> {
+        // core.py:346-347: a falsy (None or empty) cache becomes an empty
+        // object
+        let mut achievements: Value = match self.lgd.achievements() {
+            Some(value) if !is_falsy_json(value) => value.clone(),
+            _ => Value::Object(Map::new()),
+        };
+        // core.py:349: refetch when the cache is falsy, lacks a truthy value
+        // for the namespace, or update is set
+        let needs_fetch = is_falsy_json(&achievements)
+            || achievements.get(namespace).map_or(true, is_falsy_json)
+            || update;
+        if needs_fetch {
+            let response = self.egs.get_game_achievements_user(namespace)?;
+            // core.py:351: required chain of response keys
+            let records = response
+                .get("data")
+                .and_then(|data| data.get("PlayerAchievement"))
+                .and_then(|achievement| achievement.get("playerAchievementGameRecordsBySandbox"))
+                .and_then(|sandbox| sandbox.get("records"))
+                .ok_or_else(|| anyhow!("achievement response has no records"))?;
+            // core.py:352-354: store the first record, or null
+            let record = records
+                .as_array()
+                .and_then(|records| records.first())
+                .cloned()
+                .unwrap_or(Value::Null);
+            if !achievements.is_object() {
+                achievements = Value::Object(Map::new());
+            }
+            if let Some(object) = achievements.as_object_mut() {
+                object.insert(namespace.to_string(), record);
+            }
+            // core.py:355: persist the updated cache
+            self.lgd.set_achievements(achievements.clone())?;
+        }
+        // core.py:357: return the record (always present after the branch
+        // above); JSON null becomes None
+        let value = achievements
+            .get(namespace)
+            .cloned()
+            .ok_or_else(|| anyhow!("no achievement record for namespace in cache"))?;
+        Ok(if value.is_null() { None } else { Some(value) })
+    }
+
+    /// Port of Python get_achievements (core.py:359-432): merge game
+    /// achievement definitions with the player's records and classify the
+    /// result.
+    ///
+    /// Deviations:
+    /// - Python's game.achievements is always present; the Rust model stores
+    ///   Option<Achievements> and None is treated like an empty list (returns
+    ///   None). Python game.namespace is a plain attribute; Game::namespace()
+    ///   returns Option and None becomes an error.
+    /// - unlock_date is a datetime in Python but cannot be stored in a JSON
+    ///   Value; it is stored as an RFC 3339 UTC string (null when absent)
+    ///   and the completed list is sorted by the re-parsed value. Python's
+    ///   sort raises TypeError when null unlock dates are mixed with real
+    ///   ones; the Rust sort places nulls last (Option ordering).
+    /// - Required dict subscripts (KeyError in Python) are mirrored as
+    ///   anyhow errors; float(progress) accepting numeric strings becomes a
+    ///   JSON-number requirement.
+    pub fn get_achievements(&mut self, game: &Game, update: bool) -> Result<Option<Value>> {
+        // core.py:360-361: no achievement definitions
+        let definitions = match game.achievements.as_ref() {
+            Some(achievements) if !achievements.achievements.is_empty() => achievements,
+            _ => return Ok(None),
+        };
+
+        let namespace = game
+            .namespace()
+            .ok_or_else(|| anyhow!("game has no namespace"))?;
+        let user_achievements = self.get_user_achievements(&namespace, update)?;
+        // core.py:365: if user_achievements — an empty object is falsy
+        let user_achievements = user_achievements
+            .as_ref()
+            .filter(|value| !is_falsy_json(value));
+
+        // core.py:364-369: index the player records by achievement name
+        let mut user_unlocked: HashMap<String, Value> = HashMap::new();
+        if let Some(user_achievements) = user_achievements {
+            let records = user_achievements
+                .get("playerAchievements")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("user achievements have no playerAchievements list"))?;
+            for record in records {
+                let achievement = json_key(record, "playerAchievement")?;
+                let name = json_key(achievement, "achievementName")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("achievementName is not a string"))?;
+                user_unlocked.insert(name.to_string(), achievement.clone());
+            }
+        }
+
+        // core.py:371-380: the result skeleton
+        let mut achievements = json!({
+            "total_achievements": definitions.total_achievements,
+            "total_product_xp": definitions.total_product_xp,
+            "achievement_sets": Value::Array(definitions.achievement_sets.clone()),
+            "platinum_rarity": definitions.platinum_rarity.clone(),
+            "completed": [],
+            "in_progress": [],
+            "uninitiated": [],
+            "hidden": [],
+        });
+        // core.py:381-385: player totals from the user records
+        let (user_unlocked_count, user_xp, user_awards) = match user_achievements {
+            Some(user_achievements) => (
+                json_key(user_achievements, "totalUnlocked")?.clone(),
+                json_key(user_achievements, "totalXP")?.clone(),
+                json_key(user_achievements, "playerAwards")?.clone(),
+            ),
+            None => (json!(0), json!(0), json!([])),
+        };
+        if let Some(object) = achievements.as_object_mut() {
+            object.insert("user_unlocked".to_string(), user_unlocked_count);
+            object.insert("user_xp".to_string(), user_xp);
+            object.insert("user_awards".to_string(), user_awards);
+        }
+
+        // core.py:387-425: classify each achievement definition
+        let mut completed: Vec<Value> = Vec::new();
+        let mut in_progress: Vec<Value> = Vec::new();
+        let mut uninitiated: Vec<Value> = Vec::new();
+        let mut hidden: Vec<Value> = Vec::new();
+        for item in &definitions.achievements {
+            let game_ach = json_key(item, "achievement")?;
+            let name = json_key(game_ach, "name")?
+                .as_str()
+                .ok_or_else(|| anyhow!("achievement name is not a string"))?;
+            let is_unlocked = user_unlocked.contains_key(name);
+
+            // core.py:391-400: player progress for unlocked achievements
+            let mut unlocked = Value::Bool(false);
+            let mut progress = 0.0f64;
+            let mut unlock_date: Option<Value> = None;
+            if is_unlocked {
+                let user_ach = &user_unlocked[name];
+                unlocked = json_key(user_ach, "unlocked")?.clone();
+                progress = json_key(user_ach, "progress")?
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("achievement progress is not a number"))?;
+                let unlock_raw = json_key(user_ach, "unlockDate")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("achievement unlockDate is not a string"))?;
+                if unlock_raw != "N/A" {
+                    // core.py:399-400: fromisoformat(value[:-1]) with UTC
+                    // tzinfo; parse_expires_at strips the trailing character
+                    let parsed = parse_expires_at(unlock_raw).ok_or_else(|| {
+                        anyhow!("invalid achievement unlock date: {:?}", unlock_raw)
+                    })?;
+                    unlock_date = Some(Value::String(parsed.and_utc().to_rfc3339()));
+                }
+            }
+
+            // core.py:402-416: the achievement data record
+            let hidden_value = if is_unlocked {
+                Value::Bool(false)
+            } else {
+                json_key(game_ach, "hidden")?.clone()
+            };
+            let is_base = json_key(game_ach, "isBase")?.clone();
+            let xp = json_key(game_ach, "XP")?.clone();
+            let display_name = json_key(
+                game_ach,
+                if is_unlocked { "unlockedDisplayName" } else { "lockedDisplayName" }
+            )?
+                .clone();
+            let description = json_key(
+                game_ach,
+                if is_unlocked { "unlockedDescription" } else { "lockedDescription" }
+            )?
+                .clone();
+            let icon_id = json_key(
+                game_ach,
+                if is_unlocked { "unlockedIconId" } else { "lockedIconId" }
+            )?
+                .clone();
+            let icon_link = json_key(
+                game_ach,
+                if is_unlocked { "unlockedIconLink" } else { "lockedIconLink" }
+            )?
+                .clone();
+            let tier = json_key(game_ach, "tier")?.clone();
+            let rarity = json_key(game_ach, "rarity")?.clone();
+            let data = json!({
+                "name": name,
+                "is_base": is_base,
+                "hidden": hidden_value,
+                "xp": xp,
+                "unlocked": unlocked,
+                "progress": progress,
+                "unlock_date": unlock_date.unwrap_or(Value::Null),
+                "display_name": display_name,
+                "description": description,
+                "icon_id": icon_id,
+                "icon_link": icon_link,
+                "tier": tier,
+                "rarity": rarity,
+            });
+
+            // core.py:418-425: bucket the record
+            let hidden_truthy = !is_falsy_json(&hidden_value);
+            if !is_falsy_json(&unlocked) {
+                completed.push(data);
+            } else if progress > 0.0 && progress < 1.0 {
+                in_progress.push(data);
+            } else if !hidden_truthy && progress == 0.0 {
+                uninitiated.push(data);
+            } else if hidden_truthy {
+                hidden.push(data);
+            }
+        }
+
+        // core.py:427-430: sort the buckets. Python sorts by the keys held in
+        // the data dicts; the JSON port re-extracts them (see the sort-key
+        // helpers below). Sorting is stable, like Python's sorted.
+        completed.sort_by(|a, b| unlock_sort_key(b).cmp(&unlock_sort_key(a)));
+        in_progress.sort_by(|a, b| {
+            progress_sort_key(b)
+                .partial_cmp(&progress_sort_key(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        uninitiated.sort_by(|a, b| {
+            xp_sort_key(a)
+                .partial_cmp(&xp_sort_key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hidden.sort_by(|a, b| {
+            xp_sort_key(a)
+                .partial_cmp(&xp_sort_key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // core.py:432: return the merged, sorted result
+        if let Some(object) = achievements.as_object_mut() {
+            object.insert("completed".to_string(), Value::Array(completed));
+            object.insert("in_progress".to_string(), Value::Array(in_progress));
+            object.insert("uninitiated".to_string(), Value::Array(uninitiated));
+            object.insert("hidden".to_string(), Value::Array(hidden));
+        }
+        Ok(Some(achievements))
+    }
+
+    /// Port of Python get_sdl_data (core.py:434-457): selective-download
+    /// definitions for a game, preferring newer API data over the cache and
+    /// the hardcoded table.
+    ///
+    /// Deviations:
+    /// - Python gates on membership in the selective_dl games table (imported
+    ///   at core.py:71). The Rust table is private in utils::selective_dl with
+    ///   no public value accessor inside this crate, so the gate uses the
+    ///   public get_sdl_appname: it returns the matching table key when
+    ///   app_name starts with a key, and for the current table (keys Fortnite
+    ///   and Ginger, no _Mac keys) equality with app_name holds exactly for
+    ///   table keys. A future _Mac-suffixed key would make this gate stricter
+    ///   than Python there, and a key that is a proper prefix of another key
+    ///   would diverge as well.
+    /// - The hardcoded fallback value (sdl_games[app_name]) IS reachable: lead
+    ///   exposed `selective_dl::games()` as pub and the port does an exact-key
+    ///   lookup mirroring Python's dict.get (parity restored).
+    /// - Python's required dict subscripts (cached['version'], cached['data'],
+    ///   version_info['data']) raise KeyError; mirrored as anyhow errors.
+    pub fn get_sdl_data(&mut self, app_name: &str, platform: Option<&str>) -> Result<Option<Value>> {
+        let platform = platform.unwrap_or("Windows");
+        // core.py:435-436: non-Windows platforms use a suffixed app name
+        let app_name = if platform != "Win32" && platform != "Windows" {
+            format!("{}_{}", app_name, platform)
+        } else {
+            app_name.to_string()
+        };
+
+        // core.py:438-439: gate on the selective_dl table (see deviations)
+        if get_sdl_appname(&app_name) != Some(app_name.as_str()) {
+            return Ok(None);
+        }
+
+        // core.py:441: hardcoded table value fallback — parity restored via
+        // the pub selective_dl::games accessor (exact-key dict.get equivalent).
+        let mut sdl_data = crate::utils::selective_dl::games()
+            .iter()
+            .find(|(key, _)| *key == app_name.as_str())
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Null);
+        // core.py:443: cached SDL data
+        let cached = self.lgd.get_cached_sdl_data(&app_name);
+        // core.py:445-446: the latest version advertised by the update API
+        let latest: Value = {
+            let cached_version = self.lgd.get_cached_version();
+            let version_info = cached_version
+                .get("data")
+                .ok_or_else(|| anyhow!("cached version data has no data key"))?;
+            version_info
+                .get("game_overrides")
+                .and_then(|overrides| overrides.get("sdl_config"))
+                .and_then(|config| config.get(app_name.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+
+        // core.py:447: (not cached and latest) or (cached and latest and
+        // latest > cached['version'])
+        let cached_truthy = cached.as_ref().map_or(false, |value| !is_falsy_json(value));
+        let latest_truthy = !is_falsy_json(&latest);
+        let needs_download = if !cached_truthy {
+            latest_truthy
+        } else if latest_truthy {
+            let cached_version = cached
+                .as_ref()
+                .and_then(|value| value.get("version"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("cached SDL data has no version"))?;
+            latest
+                .as_str()
+                .ok_or_else(|| anyhow!("SDL version from the API is not a string"))?
+                > cached_version
+        } else {
+            false
+        };
+
+        // core.py:448-453: download and cache newer data, warn on failure
+        if needs_download {
+            let latest_str = latest.as_str().unwrap_or_default();
+            match self.lgdapi.get_sdl_config(&app_name) {
+                Ok(data) => {
+                    // Python assigns sdl_data before the cache write, so a cache
+                    // failure still returns the downloaded data
+                    sdl_data = data.clone();
+                    debug!("Downloaded SDL data for {:?}, version: {}", app_name, latest_str);
+                    if let Err(e) = self.lgd.set_cached_sdl_data(&app_name, latest_str, data) {
+                        warn!("Downloading SDL data failed with {:?}", e);
+                    }
+                }
+                Err(e) => warn!("Downloading SDL data failed with {:?}", e),
+            }
+        } else if cached_truthy {
+            // core.py:454-455: fall back to the cached data
+            sdl_data = cached
+                .as_ref()
+                .and_then(|value| value.get("data"))
+                .ok_or_else(|| anyhow!("cached SDL data has no data key"))?
+                .clone();
+        }
+
+        // core.py:457: return data if available
+        Ok(if sdl_data.is_null() { None } else { Some(sdl_data) })
+    }
+
+    /// Port of Python update_aliases (core.py:459-462): regenerate the alias
+    /// table when auto-aliasing is enabled and no aliases exist (or force is
+    /// set). Python's not self.lgd.aliases is the empty-table check.
+    pub fn update_aliases(&mut self, force: bool) {
+        let aliases_enabled =
+            !config_getbool(&self.lgd.config, "Legendary", "disable_auto_aliasing", false);
+        if aliases_enabled && (force || self.lgd.aliases.is_empty()) {
+            self.lgd.generate_aliases();
+        }
+    }
+
+    /// Port of Python get_assets (core.py:464-489): fetch and cache the
+    /// asset list for a platform, refreshing entitlements when assets change.
+    ///
+    /// Deviations:
+    /// - Python's not-logged-in guard checks self.egs.user (the session JSON
+    ///   set by start_session/resume_session); EPCAPI.user is private with no
+    ///   public accessor in this crate, so the guard uses the persisted
+    ///   userdata truthiness instead (set by every Python path that sets
+    ///   EPCAPI.user). A fresh process with saved credentials but no login
+    ///   call proceeds to the API here, where Python returns an empty list.
+    /// - Python's get_game_assets(platform=platform) defaults label to Live;
+    ///   the Rust API requires both arguments, so Live is passed explicitly.
+    /// - GameAsset has no PartialEq; the Python dict comparisons compare
+    ///   serialized JSON instead.
+    /// - Python returns the cached list by reference; the port returns an
+    ///   owned clone and errors where Python would raise KeyError (which the
+    ///   Python flow cannot reach).
+    pub fn get_assets(&mut self, update_assets: bool, platform: Option<&str>) -> Result<Vec<GameAsset>> {
+        let platform = platform.unwrap_or("Windows");
+        // core.py:465-466: do not save and always fetch when the platform is
+        // overridden or missing from the cache
+        let cached_assets = self.lgd.assets().cloned();
+        let needs_fetch = match &cached_assets {
+            None => true,
+            Some(map) => update_assets || map.is_empty() || !map.contains_key(platform),
+        };
+
+        if needs_fetch {
+            // core.py:467-469: if not logged in, return an empty list
+            let has_user = self
+                .lgd
+                .userdata()
+                .map(|data| !is_falsy_json(data))
+                .unwrap_or(false);
+            if !has_user {
+                return Ok(Vec::new());
+            }
+
+            // core.py:471: copy the cache or start empty (cloned so the original
+            // stays available for the change comparison below)
+            let mut assets = cached_assets.clone().unwrap_or_default();
+
+            // core.py:473-478: fetch the platform's asset list
+            let fetched = self.egs.get_game_assets(platform, "Live")?;
+            let asset_list: Vec<GameAsset> = fetched
+                .as_array()
+                .map(|elements| elements.iter().map(GameAsset::from_egs_json).collect())
+                .unwrap_or_default();
+            assets.insert(platform.to_string(), asset_list);
+
+            // core.py:480-483: only get entitlements if there was an update
+            let assets_changed = match &cached_assets {
+                Some(old) => serde_json::to_value(old)? != serde_json::to_value(&assets)?,
+                None => true,
+            };
+            let no_entitlements = self.lgd.entitlements().map_or(true, is_falsy_json);
+            if assets_changed || no_entitlements {
+                info!("Updating entitlements.");
+                let entitlements = self.egs.get_user_entitlements_full()?;
+                self.lgd.set_entitlements(Value::Array(entitlements))?;
+            }
+
+            // core.py:485-487: only save (and write to disk) if there were
+            // changes
+            if assets_changed {
+                self.lgd.set_assets(assets)?;
+            }
+        }
+
+        // core.py:489: the platform's asset list
+        self.lgd
+            .assets()
+            .and_then(|map| map.get(platform))
+            .cloned()
+            .ok_or_else(|| anyhow!("no cached assets for platform {}", platform))
+    }
+
+    /// Port of Python get_asset (core.py:491-498): the asset for an app on a
+    /// platform, refreshing the cache when needed.
+    ///
+    /// Deviations: Python's platform-not-in-cache check raises TypeError when
+    /// the cache is missing entirely; the port treats a missing cache as needing
+    /// a fetch. A missing asset raises ValueError in Python; mirrored as an
+    /// anyhow error.
+    pub fn get_asset(
+        &mut self,
+        app_name: &str,
+        platform: Option<&str>,
+        update: bool,
+    ) -> Result<GameAsset> {
+        let platform = platform.unwrap_or("Windows");
+        // core.py:492-493
+        let needs_fetch = match self.lgd.assets() {
+            None => true,
+            Some(map) => update || !map.contains_key(platform),
+        };
+        if needs_fetch {
+            self.get_assets(true, Some(platform))?;
+        }
+        // core.py:495-498: the first matching asset, ValueError when none
+        self.lgd
+            .assets()
+            .and_then(|map| map.get(platform))
+            .and_then(|list| list.iter().find(|asset| asset.app_name == app_name))
+            .cloned()
+            .ok_or_else(|| anyhow!("no asset for app {:?} on platform {:?}", app_name, platform))
+    }
+
+    /// Port of Python asset_valid (core.py:500-502).
+    ///
+    /// Deviation: Python's self.lgd.assets['Windows'] raises TypeError or
+    /// KeyError when the cache or the Windows entry is missing; the port
+    /// returns false. (&mut self because LGDLFS::assets loads lazily.)
+    pub fn asset_valid(&mut self, app_name: &str) -> bool {
+        // EGL sync is only supported for Windows titles so this is fine
+        self.lgd
+            .assets()
+            .and_then(|map| map.get("Windows"))
+            .map_or(false, |list| list.iter().any(|asset| asset.app_name == app_name))
+    }
+
+    /// Port of Python asset_available (core.py:504-513).
+    ///
+    /// Deviation: Python catches only ValueError (missing asset) and lets other
+    /// exceptions (e.g. HTTP errors from the asset refresh) propagate; anyhow
+    /// errors carry no matchable variants, so every get_asset failure yields
+    /// false here.
+    pub fn asset_available(&mut self, game: &Game, platform: Option<&str>) -> bool {
+        // Just say yes for Origin titles
+        if game
+            .third_party_store()
+            .map_or(false, |store| !store.is_empty())
+        {
+            return true;
+        }
+        match self.get_asset(&game.app_name, platform, false) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Port of Python get_game (core.py:515-518).
+    pub fn get_game(
+        &mut self,
+        app_name: &str,
+        update_meta: bool,
+        platform: Option<&str>,
+    ) -> Result<Option<Game>> {
+        // core.py:516-517
+        if update_meta {
+            self.get_game_list(true, platform)?;
+        }
+        Ok(self.lgd.get_game_meta(app_name))
+    }
+
+    /// Port of Python get_game_list (core.py:520-521).
+    pub fn get_game_list(
+        &mut self,
+        update_assets: bool,
+        platform: Option<&str>,
+    ) -> Result<Vec<Game>> {
+        // core.py:521: the first element of get_game_and_dlc_list
+        Ok(self
+            .get_game_and_dlc_list(update_assets, platform, false, true)?
+            .0)
+    }
+}
+
+/// Python sys.platform for the current OS (core.py:16 imports sys.platform as
+/// sys_platform; core.py:343 uses it as the game_wiki key). The values are
+/// win32/linux/darwin; std::env::consts::OS spells Windows and macOS
+/// differently, so they are mapped here (game_workarounds.rs uses the same
+/// mapping); other const values already match sys.platform.
+fn sys_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+/// Mirror a Python dict[key] access on JSON values: a missing key raises
+/// KeyError in Python and surfaces here as an anyhow error.
+fn json_key<'a>(value: &'a Value, key: &str) -> Result<&'a Value> {
+    value
+        .get(key)
+        .ok_or_else(|| anyhow!("missing key in JSON object: {}", key))
+}
+
+/// Sort key for the completed achievements list: the re-parsed unlock_date
+/// string (None when absent or unparseable).
+fn unlock_sort_key(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    value
+        .get("unlock_date")
+        .and_then(Value::as_str)
+        .and_then(parse_expires_at)
+        .map(|naive| naive.and_utc())
+}
+
+/// Sort key for the in_progress list: the progress fraction.
+fn progress_sort_key(value: &Value) -> f64 {
+    value.get("progress").and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+/// Sort key for the uninitiated and hidden lists: the achievement XP.
+fn xp_sort_key(value: &Value) -> f64 {
+    value.get("xp").and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+// --- section 2 continued: game lists, metadata refresh, and the
+// --- installed-game queries (core.py:523-735) ---
+
+impl LegendaryCore {
+    /// Port of Python get_game_and_dlc_list (core.py:523-631): the core
+    /// game list query. Fetches assets for the relevant platforms, refreshes
+    /// metadata for stale or missing entries, and splits the result into
+    /// regular games and DLC keyed by main-game item id.
+    ///
+    /// Deviations:
+    /// - Python threads the metadata batch with ThreadPoolExecutor(16) when
+    ///   more than 5 apps need updating, and the pool is torn down without
+    ///   consuming the result iterator, so batch errors are lost. The Rust
+    ///   port runs the batch sequentially on the calling thread (the EPCAPI
+    ///   and LGDLFS handles are not shareable across threads), swallowing
+    ///   batch errors the same way; the retry loop below re-fetches failures
+    ///   sequentially, propagating their errors as Python does.
+    /// - Python dicts have insertion order and the sorted() calls give
+    ///   deterministic iteration, mirrored here by sorting app names. Where
+    ///   Python takes the first entry of an unsorted dict (the
+    ///   next(iter(...)) asset picks), the port takes an arbitrary entry;
+    ///   namespace/catalog_item_id are the same for all platforms (per the
+    ///   Python comment).
+    /// - Python's direct app_assets['Windows'] subscript raises KeyError
+    ///   when the entry is missing; mirrored as an anyhow error.
+    /// - defaultdict(list) is a HashMap with the entry API; the main game
+    ///   id is required to be a string here (KeyError on a missing id as in
+    ///   Python, plus a type check the Python dict key would tolerate).
+    pub fn get_game_and_dlc_list(
+        &mut self,
+        update_assets: bool,
+        platform: Option<&str>,
+        force_refresh: bool,
+        skip_ue: bool,
+    ) -> Result<(Vec<Game>, HashMap<String, Vec<Game>>)> {
+        let platform = platform.unwrap_or("Windows");
+        let mut ret: Vec<Game> = Vec::new();
+        let mut dlc: HashMap<String, Vec<Game>> = HashMap::new();
+        let mut meta_updated = false;
+
+        // core.py:529-535: fetch asset information for Windows, all
+        // installed platforms, and the specified one
+        let mut platforms: HashSet<String> = HashSet::new();
+        platforms.insert("Windows".to_string());
+        platforms.insert(platform.to_string());
+        platforms.extend(self.get_installed_platforms());
+        for fetch_platform in platforms {
+            self.get_assets(update_assets, Some(fetch_platform.as_str()))?;
+        }
+
+        // core.py:537-538: no asset data at all
+        let lgd_assets = match self.lgd.assets().cloned() {
+            Some(map) if !map.is_empty() => map,
+            _ => return Ok((ret, dlc)),
+        };
+
+        // core.py:540-546: index the assets by app name and platform
+        let mut assets: HashMap<String, HashMap<String, GameAsset>> = HashMap::new();
+        for (platform_key, asset_list) in &lgd_assets {
+            for asset in asset_list {
+                assets
+                    .entry(asset.app_name.clone())
+                    .or_default()
+                    .insert(platform_key.clone(), asset.clone());
+            }
+        }
+
+        // core.py:548-570: schedule metadata updates for stale or missing
+        // games
+        let mut fetch_list: Vec<(String, String, String, bool)> = Vec::new();
+        let mut games: HashMap<String, Game> = HashMap::new();
+        let mut app_names: Vec<String> = assets.keys().cloned().collect();
+        app_names.sort();
+        for app_name in &app_names {
+            let app_assets = &assets[app_name];
+            if skip_ue && app_assets.values().any(|asset| asset.namespace == "ue") {
+                continue;
+            }
+
+            let game = self.lgd.get_game_meta(app_name);
+            let mut asset_updated = false;
+            let mut sidecar_updated = false;
+            let mut achievements_updated = false;
+            if let Some(game) = game.as_ref() {
+                asset_updated = app_assets.iter().any(|(platform_key, asset)| {
+                    game.app_version(platform_key) != Some(asset.build_version.as_str())
+                });
+                // assuming sidecar data is the same for all platforms, just
+                // check the baseline (Windows) for updates.
+                let windows_asset = app_assets
+                    .get("Windows")
+                    .ok_or_else(|| anyhow!("app assets have no Windows entry"))?;
+                sidecar_updated = windows_asset.sidecar_rev > 0
+                    && game
+                        .sidecar
+                        .as_ref()
+                        .map_or(true, |sidecar| sidecar.rev != windows_asset.sidecar_rev);
+                achievements_updated = game.achievements.is_none() || asset_updated;
+                games.insert(app_name.clone(), game.clone());
+            }
+
+            // core.py:565: refresh when metadata is missing, forced, or stale
+            let should_fetch = update_assets
+                && (game.is_none()
+                    || force_refresh
+                    || asset_updated
+                    || sidecar_updated
+                    || achievements_updated);
+            if should_fetch {
+                debug!("Scheduling metadata update for {}", app_name);
+                // namespace/catalog item are the same for all platforms, so we
+                // can just use the first one
+                if let Some(game_asset) = app_assets.values().next() {
+                    fetch_list.push((
+                        app_name.clone(),
+                        game_asset.namespace.clone(),
+                        game_asset.catalog_item_id.clone(),
+                        sidecar_updated,
+                    ));
+                    meta_updated = true;
+                }
+            }
+        }
+
+        // core.py:600-607: Python only threads the batch above a threshold
+        // because thread pool setup and teardown takes time; see the
+        // deviations above for the sequential port.
+        let mut still_needs_update: HashSet<String> =
+            fetch_list.iter().map(|(app_name, ..)| app_name.clone()).collect();
+        let use_threads = fetch_list.len() > 5;
+        if !fetch_list.is_empty() {
+            info!("Fetching metadata for {} app(s).", fetch_list.len());
+            if use_threads {
+                for (app_name, namespace, catalog_item_id, update_sidecar) in &fetch_list {
+                    // Python's executor.map result is never consumed, so batch
+                    // errors are lost; mirror by swallowing (and logging) them
+                    let result = self.fetch_game_meta(
+                        app_name,
+                        namespace,
+                        catalog_item_id,
+                        *update_sidecar,
+                        &assets,
+                        &mut games,
+                        &mut still_needs_update,
+                    );
+                    if let Err(e) = result {
+                        debug!("Metadata update for {} failed with {:?}", app_name, e);
+                    }
+                }
+            }
+        }
+
+        // core.py:609-625: collect the final lists, retrying missing metadata
+        for app_name in &app_names {
+            let app_assets = &assets[app_name];
+            if skip_ue && app_assets.values().any(|asset| asset.namespace == "ue") {
+                continue;
+            }
+
+            let mut game = games.get(app_name).cloned();
+            // retry if metadata is still missing or threaded loading wasn't used
+            if game.is_none() || still_needs_update.contains(app_name) {
+                if use_threads {
+                    warn!("Fetching metadata for {} failed, retrying", app_name);
+                }
+                if let Some(game_asset) = app_assets.values().next() {
+                    self.fetch_game_meta(
+                        app_name,
+                        &game_asset.namespace,
+                        &game_asset.catalog_item_id,
+                        true,
+                        &assets,
+                        &mut games,
+                        &mut still_needs_update,
+                    )?;
+                }
+                game = games.get(app_name).cloned();
+            }
+            let game = match game {
+                Some(game) => game,
+                None => {
+                    return Err(anyhow!(
+                        "metadata update did not yield a game for {}", app_name
+                    ));
+                }
+            };
+
+            if game.is_dlc() && app_assets.contains_key(platform) {
+                // core.py:622-623: group DLC under the main game's item id
+                let main_id = json_key(json_key(&game.metadata, "mainGameItem")?, "id")?;
+                let main_id = main_id
+                    .as_str()
+                    .ok_or_else(|| anyhow!("mainGameItem id is not a string"))?;
+                dlc.entry(main_id.to_string()).or_default().push(game);
+            } else {
+                // core.py:624-625: skip mods-only entries
+                let mut has_mods = false;
+                if let Some(categories) =
+                    game.metadata.get("categories").and_then(Value::as_array)
+                {
+                    for item in categories {
+                        if json_key(item, "path")?.as_str() == Some("mods") {
+                            has_mods = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_mods && app_assets.contains_key(platform) {
+                    ret.push(game);
+                }
+            }
+        }
+
+        // core.py:627-631
+        self.update_aliases(meta_updated);
+        if meta_updated {
+            self._prune_metadata()?;
+        }
+        Ok((ret, dlc))
+    }
+
+    /// Port of the nested Python fetch_game_meta (core.py:572-598): fetch
+    /// catalog metadata, an optional sidecar, and achievement definitions
+    /// for one app, then persist the merged Game.
+    ///
+    /// Deviations:
+    /// - Python's get_game_manifest call relies on the platform='Windows'
+    ///   and label='Live' defaults; the Rust API takes both, so they are
+    ///   passed explicitly.
+    /// - Python constructs Game with model defaults for the fields it does
+    ///   not pass; the Rust struct requires them, so base_urls starts empty
+    ///   and sidecar is None until fetched.
+    /// - The sidecar config string is parsed with serde_json instead of
+    ///   json.loads; parse failures become errors (ValueError in Python).
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_game_meta(
+        &mut self,
+        app_name: &str,
+        namespace: &str,
+        catalog_item_id: &str,
+        update_sidecar: bool,
+        assets: &HashMap<String, HashMap<String, GameAsset>>,
+        games: &mut HashMap<String, Game>,
+        still_needs_update: &mut HashSet<String>,
+    ) -> Result<()> {
+        // core.py:574-577: missing metadata falls back to a placeholder
+        let eg_meta_value = self.egs.get_game_info(namespace, catalog_item_id, Some(10.0))?;
+        let eg_meta = match eg_meta_value {
+            Some(value) if !is_falsy_json(&value) => value,
+            _ => {
+                warn!("App {} does not have any metadata!", app_name);
+                json!({ "title": "Unknown" })
+            }
+        };
+
+        // core.py:579-587: sidecar data is a JSON object encoded as a
+        // string for some reason
+        let mut sidecar: Option<Sidecar> = None;
+        if update_sidecar {
+            debug!("Updating sidecar information for {}...", app_name);
+            let manifest_response = self.egs.get_game_manifest(
+                namespace,
+                catalog_item_id,
+                app_name,
+                "Windows",
+                "Live",
+            )?;
+            let manifest_info = manifest_response
+                .get("elements")
+                .and_then(Value::as_array)
+                .and_then(|elements| elements.first())
+                .ok_or_else(|| anyhow!("manifest response has no elements"))?;
+            if let Some(sidecar_value) = manifest_info.get("sidecar") {
+                let config_text = json_key(sidecar_value, "config")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("sidecar config is not a string"))?;
+                let config: Value = serde_json::from_str(config_text)
+                    .map_err(|e| anyhow!("sidecar config is not valid JSON: {e}"))?;
+                let rev = json_key(sidecar_value, "rvn")?
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("sidecar rvn is not an integer"))?;
+                sidecar = Some(Sidecar { config, rev });
+            }
+        }
+
+        // core.py:589-591: achievement definitions
+        debug!("Updating achievement information for {}...", app_name);
+        let achievements_response = self.egs.get_game_achievements(namespace)?;
+        let achievements = Achievements::from_egs_json(&achievements_response);
+
+        // core.py:593-594: build the game record
+        let title = json_key(&eg_meta, "title")?
+            .as_str()
+            .ok_or_else(|| anyhow!("game metadata title is not a string"))?;
+        let asset_infos = assets
+            .get(app_name)
+            .ok_or_else(|| anyhow!("no assets for app {}", app_name))?
+            .clone();
+        let game = Game {
+            app_name: app_name.to_string(),
+            app_title: title.to_string(),
+            asset_infos,
+            base_urls: Vec::new(),
+            metadata: eg_meta,
+            sidecar,
+            achievements: Some(achievements),
+        };
+
+        // core.py:595-598: persist, register, and mark as updated (the
+        // suppress(KeyError) removal is a no-op on a HashSet::remove)
+        self.lgd.set_game_meta(&game.app_name, &game)?;
+        games.insert(app_name.to_string(), game);
+        still_needs_update.remove(app_name);
+        Ok(())
+    }
+
+    /// Port of Python _prune_metadata (core.py:633-650): delete metadata for
+    /// apps without assets that are not installed and not third-party
+    /// titles.
+    ///
+    /// Deviation: Python raises AttributeError when a listed app name has no
+    /// metadata at all (game.third_party_store on None); the port holds off
+    /// deleting in that case. is_installed is defined in a later section of
+    /// core.py (core.py:1374).
+    fn _prune_metadata(&mut self) -> Result<()> {
+        // compile list of games without assets, then delete their metadata
+        let mut platform_set: HashSet<String> = self.get_installed_platforms();
+        platform_set.insert("Windows".to_string());
+        let mut available_assets: HashSet<String> = HashSet::new();
+        for platform in &platform_set {
+            let assets = self.get_assets(false, Some(platform.as_str()))?;
+            available_assets.extend(assets.iter().map(|asset| asset.app_name.clone()));
+        }
+
+        for app_name in self.lgd.get_game_app_names() {
+            if available_assets.contains(&app_name) {
+                continue;
+            }
+            // if metadata is still used by an install hold-off on deleting it
+            if self.is_installed(&app_name) {
+                continue;
+            }
+            let game = self.get_game(&app_name, false, None)?;
+            let Some(game) = game else {
+                // Python would raise AttributeError here; hold off deleting
+                continue;
+            };
+            // Origin games etc.
+            if game
+                .third_party_store()
+                .map_or(false, |store| !store.is_empty())
+            {
+                continue;
+            }
+            debug!("Removing old/unused metadata for {:?}", app_name);
+            self.lgd.delete_game_meta(&app_name)?;
+        }
+        Ok(())
+    }
+
+    /// Port of Python get_non_asset_library_items (core.py:652-692): games
+    /// without assets for installation, for instance games delivered via
+    /// third-party stores that do not have assets for installation.
+    ///
+    /// Deviations:
+    /// - Python's get_library_items() relies on the include_metadata=True
+    ///   default; the Rust API takes the flag, so it is passed explicitly.
+    /// - Python subscripts the get_game_info result directly (TypeError on
+    ///   None); the port errors when the item is missing or has no title.
+    /// - The Game construction uses the Python model defaults for the
+    ///   fields that are not passed (empty asset_infos and base_urls, no
+    ///   sidecar, no achievements).
+    pub fn get_non_asset_library_items(
+        &mut self,
+        force_refresh: bool,
+        skip_ue: bool,
+    ) -> Result<(Vec<Game>, HashMap<String, Vec<Game>>)> {
+        let mut ret: Vec<Game> = Vec::new();
+        let mut dlc: HashMap<String, Vec<Game>> = HashMap::new();
+        // core.py:664-667: get all the app names to ignore, plus the broken
+        // old app name that should always be ignored
+        let mut ignore: HashSet<String> = self
+            .get_assets(false, None)?
+            .iter()
+            .map(|asset| asset.app_name.clone())
+            .collect();
+        ignore.insert("1".to_string());
+
+        // core.py:669: iterate the library items
+        let library_items = self.egs.get_library_items(true)?;
+        for libitem in &library_items {
+            // core.py:670-671: skip Unreal Marketplace entries
+            let namespace = json_key(libitem, "namespace")?
+                .as_str()
+                .ok_or_else(|| anyhow!("library item namespace is not a string"))?;
+            if skip_ue && namespace == "ue" {
+                continue;
+            }
+            // core.py:672-677: skip entries without an app name, ignored app
+            // names, and private sandboxes
+            let app_name = match libitem.get("appName").and_then(Value::as_str) {
+                Some(app_name) => app_name,
+                None => continue,
+            };
+            if ignore.contains(app_name) {
+                continue;
+            }
+            if json_key(libitem, "sandboxType")?.as_str() == Some("PRIVATE") {
+                continue;
+            }
+
+            // core.py:679-683: fetch and store metadata when missing or forced
+            let mut game = self.lgd.get_game_meta(app_name);
+            if game.is_none() || force_refresh {
+                let catalog_item_id = json_key(libitem, "catalogItemId")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("library item catalogItemId is not a string"))?;
+                let eg_meta = self
+                    .egs
+                    .get_game_info(namespace, catalog_item_id, None)?
+                    .ok_or_else(|| anyhow!("library item has no metadata: {}", app_name))?;
+                let title = json_key(&eg_meta, "title")?
+                    .as_str()
+                    .ok_or_else(|| anyhow!("game metadata title is not a string"))?;
+                game = Some(Game {
+                    app_name: app_name.to_string(),
+                    app_title: title.to_string(),
+                    asset_infos: HashMap::new(),
+                    base_urls: Vec::new(),
+                    metadata: eg_meta,
+                    sidecar: None,
+                    achievements: None,
+                });
+                if let Some(game) = game.as_ref() {
+                    self.lgd.set_game_meta(&game.app_name, game)?;
+                }
+            }
+            // the branch above always produces a game; defensive fallback
+            let Some(game) = game else {
+                continue;
+            };
+
+            // core.py:685-688: split into DLC and regular games
+            if game.is_dlc() {
+                let main_id = json_key(json_key(&game.metadata, "mainGameItem")?, "id")?;
+                let main_id = main_id
+                    .as_str()
+                    .ok_or_else(|| anyhow!("mainGameItem id is not a string"))?;
+                dlc.entry(main_id.to_string()).or_default().push(game);
+            } else {
+                let mut has_mods = false;
+                if let Some(categories) =
+                    game.metadata.get("categories").and_then(Value::as_array)
+                {
+                    for item in categories {
+                        if json_key(item, "path")?.as_str() == Some("mods") {
+                            has_mods = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_mods {
+                    ret.push(game);
+                }
+            }
+        }
+
+        // core.py:690-692: force refresh to make sure these titles are
+        // included in aliasing
+        self.update_aliases(true);
+        Ok((ret, dlc))
+    }
+
+    /// Port of Python get_dlc_for_game (core.py:694-704): the DLC entries
+    /// belonging to a game.
+    ///
+    /// Deviation: Python's defaultdict returns an empty list for unknown
+    /// keys (inserting it as a side effect); the port reads with get and
+    /// defaults to an empty list, which is observably equivalent. A missing
+    /// catalog_item_id yields an empty list, matching Python's dlcs[None].
+    pub fn get_dlc_for_game(
+        &mut self,
+        app_name: &str,
+        platform: Option<&str>,
+    ) -> Result<Vec<Game>> {
+        // core.py:695-698
+        let game = self.get_game(app_name, false, None)?;
+        let Some(game) = game else {
+            warn!("Metadata for {} is missing!", app_name);
+            return Ok(Vec::new());
+        };
+
+        // core.py:700-701: dlc shouldn't have DLC
+        if game.is_dlc() {
+            return Ok(Vec::new());
+        }
+
+        // core.py:703-704
+        let (_, dlcs) = self.get_game_and_dlc_list(false, platform, false, true)?;
+        let key = game.catalog_item_id();
+        Ok(key
+            .and_then(|key| dlcs.get(&key))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Port of Python get_installed_platforms (core.py:706-707).
+    pub fn get_installed_platforms(&mut self) -> HashSet<String> {
+        self._get_installed_list(false)
+            .into_iter()
+            .map(|game| game.platform)
+            .collect()
+    }
+
+    /// Port of Python get_installed_list (core.py:709-714): the installed
+    /// games, running the EGL sync first when enabled.
+    ///
+    /// Deviation: egl_sync and egl_sync_enabled are defined in a later
+    /// section of core.py (core.py:2088, 2139); the forward calls assume
+    /// they are ported as methods with the signatures used here.
+    pub fn get_installed_list(&mut self, include_dlc: bool) -> Vec<InstalledGame> {
+        if self.egl_sync_enabled() {
+            debug!("Running EGL sync...");
+            self.egl_sync(None);
+        }
+        self._get_installed_list(include_dlc)
+    }
+
+    /// Port of Python _get_installed_list (core.py:716-720).
+    fn _get_installed_list(&mut self, include_dlc: bool) -> Vec<InstalledGame> {
+        let games = self.lgd.get_installed_list();
+        if include_dlc {
+            games
+        } else {
+            games.into_iter().filter(|game| !game.is_dlc).collect()
+        }
+    }
+
+    /// Port of Python get_installed_dlc_list (core.py:722-723).
+    pub fn get_installed_dlc_list(&mut self) -> Vec<InstalledGame> {
+        self.lgd
+            .get_installed_list()
+            .into_iter()
+            .filter(|game| game.is_dlc)
+            .collect()
+    }
+
+    /// Port of Python get_installed_game (core.py:725-731): the installed
+    /// game entry for an app, syncing with EGL first when applicable.
+    ///
+    /// Deviations:
+    /// - Python's return annotation says InstalledGame but None is
+    ///   possible (no entry in the installed list); the port returns Option.
+    /// - egl_sync/egl_sync_enabled are defined in a later section of
+    ///   core.py (core.py:2088, 2139); Python's egl_sync(app_name='')
+    ///   default becomes Option<&str>, with None meaning all apps.
+    pub fn get_installed_game(
+        &mut self,
+        app_name: &str,
+        skip_sync: bool,
+    ) -> Option<InstalledGame> {
+        let mut igame = self._get_installed_game(app_name);
+        let needs_sync = !skip_sync
+            && igame.is_some()
+            && self.egl_sync_enabled()
+            && igame
+                .as_ref()
+                .map_or(false, |game| !game.egl_guid.is_empty())
+            && igame.as_ref().map_or(false, |game| !game.is_dlc);
+        if needs_sync {
+            self.egl_sync(Some(app_name));
+            igame = self._get_installed_game(app_name);
+        }
+        igame
+    }
+
+    /// Port of Python _get_installed_game (core.py:733-734).
+    fn _get_installed_game(&mut self, app_name: &str) -> Option<InstalledGame> {
+        self.lgd.get_installed_game(app_name)
     }
 }

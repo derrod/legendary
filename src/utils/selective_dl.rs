@@ -40,7 +40,7 @@ fn fortnite_sdl() -> Value {
 
 /// `games` from the Python module: `app_name` key → SDL definitions.
 /// Insertion order is preserved (`Fortnite` before `Ginger`).
-fn games() -> &'static [(&'static str, Value)] {
+pub fn games() -> &'static [(&'static str, Value)] {
     static GAMES: OnceLock<Vec<(&'static str, Value)>> = OnceLock::new();
     GAMES.get_or_init(|| vec![(
         "Fortnite",
