@@ -35,6 +35,7 @@ thiserror = "2"
 url = "2"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
 wildmatch = "2"
 
 [target.'cfg(windows)'.dependencies]
