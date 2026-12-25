@@ -27,6 +27,11 @@ class DownloaderTask:
     url: str
     chunk_guid: int
     shm: SharedMemorySegment
+    chunk_sha_hash: Optional[bytes] = None
+
+    def result(self, **kwargs) -> 'DownloaderTaskResult':
+        return DownloaderTaskResult(url=self.url, chunk_guid=self.chunk_guid, shm=self.shm,
+                                    chunk_sha_hash=self.chunk_sha_hash, **kwargs)
 
 
 @dataclass
@@ -34,7 +39,7 @@ class DownloaderTaskResult(DownloaderTask):
     """
     Result of DownloaderTask provided by download workers
     """
-    success: bool
+    success: bool = False
     size_downloaded: Optional[int] = None
     size_decompressed: Optional[int] = None
 

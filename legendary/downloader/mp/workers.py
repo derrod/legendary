@@ -2,6 +2,7 @@
 import logging
 import os
 import time
+from hashlib import sha1
 from logging.handlers import QueueHandler
 from multiprocessing import Process
 from multiprocessing.shared_memory import SharedMemory
@@ -14,7 +15,6 @@ from legendary.lfs.wine_helpers import case_insensitive_file_search
 from legendary.models.chunk import Chunk
 from legendary.models.downloading import (
     DownloaderTask,
-    DownloaderTaskResult,
     TaskFlags,
     TerminateWorkerTask,
     WriterTask,
@@ -85,12 +85,11 @@ class DLWorker(Process):
                 logger.debug('Worker received termination signal, shutting down...')
                 break
 
-            tries = 0
             compressed = 0
-            chunk = None
+            data = None
 
             try:
-                while tries < self.max_retries:
+                for tries in range(self.max_retries):
                     # retry once immediately, otherwise do exponential backoff
                     if tries > 1:
                         sleep_time = 2**(tries-1)
@@ -103,50 +102,40 @@ class DLWorker(Process):
                     try:
                         r = self.session.get(job.url, timeout=self.dl_timeout)
                         r.raise_for_status()
-                    except Exception as e:
-                        logger.warning(f'Chunk download for {job.chunk_guid} failed: ({e!r}), retrying...')
-                        continue
 
-                    if r.status_code != 200:
-                        logger.warning(f'Chunk download for {job.chunk_guid} failed: status {r.status_code}, retrying...')
-                        continue
-                    else:
                         compressed = len(r.content)
                         chunk = Chunk.read_buffer(r.content, self.secrets)
+                        if chunk.guid_num != job.chunk_guid:
+                            raise ValueError(f'Chunk GUID mismatch: expected {job.chunk_guid:x}, '
+                                             f'got {chunk.guid_num:x}')
+
+                        data = chunk.data
+                        data_sha_hash = sha1(data).digest()
+                        if job.chunk_sha_hash and data_sha_hash != job.chunk_sha_hash:
+                            raise ValueError(f'SHA-1 hash mismatch: expected {job.chunk_sha_hash.hex()}, '
+                                             f'got {data_sha_hash.hex()}')
+                        if len(data) > job.shm.size:
+                            raise ValueError('Downloaded chunk is longer than SharedMemorySegment!')
+
+                        self.shm.buf[job.shm.offset:job.shm.offset + len(data)] = data
                         break
+                    except Exception as e:
+                        logger.warning(f'Chunk download for {job.chunk_guid} failed: ({e!r}), retrying...')
                 else:
                     raise TimeoutError('Max retries reached')
             except Exception as e:
                 logger.error(f'Job for {job.chunk_guid} failed with: {e!r}, fetching next one...')
                 # add failed job to result queue to be requeued
-                self.o_q.put(DownloaderTaskResult(success=False, **job.__dict__))
-            except KeyboardInterrupt:
-                logger.warning('Immediate exit requested, quitting...')
-                break
-
-            if not chunk:
-                logger.warning('Chunk somehow None?')
-                self.o_q.put(DownloaderTaskResult(success=False, **job.__dict__))
-                continue
-
-            # decompress stuff
-            try:
-                data = chunk.data
-                size = len(data)
-                if size > job.shm.size:
-                    logger.fatal('Downloaded chunk is longer than SharedMemorySegment!')
-
-                self.shm.buf[job.shm.offset:job.shm.offset + size] = data
-                del chunk
-                self.o_q.put(DownloaderTaskResult(success=True, size_decompressed=size,
-                                                  size_downloaded=compressed, **job.__dict__))
-            except Exception as e:
-                logger.warning(f'Job for {job.chunk_guid} failed with: {e!r}, fetching next one...')
-                self.o_q.put(DownloaderTaskResult(success=False, **job.__dict__))
+                self.o_q.put(job.result(success=False))
                 continue
             except KeyboardInterrupt:
                 logger.warning('Immediate exit requested, quitting...')
                 break
+
+            size = len(data)
+            del data
+            self.o_q.put(job.result(success=True, size_decompressed=size,
+                                    size_downloaded=compressed))
 
         self.shm.close()
 
