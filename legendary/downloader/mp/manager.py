@@ -463,7 +463,8 @@ class DLManager(Process):
                 self.log.debug(f'Adding {chunk.guid_num} (active: {self.active_tasks})')
                 try:
                     self.dl_worker_queue.put(DownloaderTask(url=self.base_url + '/' + chunk.path,
-                                                            chunk_guid=c_guid, shm=sms),
+                                                            chunk_guid=c_guid, shm=sms,
+                                                            chunk_sha_hash=chunk.sha_hash),
                                              timeout=1.0)
                 except Exception as e:
                     self.log.warning(f'Failed to add to download queue: {e!r}')
@@ -551,8 +552,9 @@ class DLManager(Process):
                     else:
                         self.log.error(f'Download for {res.chunk_guid} failed, retrying...')
                         try:
-                            # since the result is a subclass of the task we can simply resubmit the result object
-                            self.dl_worker_queue.put(res, timeout=1.0)
+                            retry_task = DownloaderTask(url=res.url, chunk_guid=res.chunk_guid, shm=res.shm,
+                                                        chunk_sha_hash=res.chunk_sha_hash)
+                            self.dl_worker_queue.put(retry_task, timeout=1.0)
                             self.active_tasks += 1
                         except Exception as e:
                             self.log.warning(f'Failed adding retry task to queue! {e!r}')
